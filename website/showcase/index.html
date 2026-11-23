@@ -116,6 +116,7 @@
     text-decoration: none;
     transition: border-color 0.18s ease, transform 0.18s ease;
   }
+  .project-card--featured { grid-column: 1 / -1; }
   .project-card:hover {
     border-color: var(--showcase-line);
     transform: translateY(-3px);
@@ -272,6 +273,26 @@
       </div>
 
       <section class="showcase-grid" aria-label="Apps built with MyRust">
+        <a class="project-card project-card--featured" href="/flagship/">
+          <div class="project-shot">
+            <img src="/assets/showcase/aether.webp" alt="AETHER deep-space array console built with MyRust" loading="eager">
+          </div>
+          <div class="project-copy">
+            <div class="project-heading">
+              <h2>AETHER</h2>
+              <span class="project-arrow" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 17 17 7"/><path d="M7 7h10v10"/></svg>
+              </span>
+            </div>
+            <p class="project-description">
+              A deep-space array console — live spectrum, 1,024-row virtual table, forms and a blurred drawer — holding 60 fps on the GPU and redrawing only what changes.
+            </p>
+            <div class="project-tags" aria-label="Platforms">
+              <span class="project-tag">web</span>
+            </div>
+          </div>
+        </a>
+
         <a class="project-card" href="/2048/">
           <div class="project-shot">
             <img src="/assets/showcase/2048.png" alt="2048 game board built with MyRust" loading="eager">
