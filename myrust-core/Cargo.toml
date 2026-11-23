@@ -55,11 +55,12 @@ tokio.workspace = true
 tracing.workspace = true
 tray-icon.workspace = true
 wry.workspace = true
-wgpu = { workspace = true, optional = true }
 zip.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk.workspace = true
+gdkx11 = "0.18"
+x11rb = "0.13"
 accesskit_unix = { version = "0.24", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -76,6 +77,7 @@ objc2-app-kit = { workspace = true, features = [
 [target.'cfg(target_os = "windows")'.dependencies]
 accesskit_windows = { workspace = true, optional = true }
 interprocess.workspace = true
+wgpu = { workspace = true, optional = true }
 windows = { workspace = true, features = [
     "UI_ViewManagement",
     "Win32_Foundation",

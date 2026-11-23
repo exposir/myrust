@@ -70,7 +70,7 @@ native 窗口没有内容自适应 flyout/panel API。`panel` 被记录但当前
 
 ## 嵌入 WebView
 
-`Context::web_view(id, width, height)` 为系统 WebView 预留一个 flex 布局盒。区域占用布局空间、参与滚动与裁剪，并可逐帧显隐。它不是网页快照，也不是 wgpu 纹理：宿主会在 GPU/CPU native UI 像素之上创建一个真实的 wry 子视图。
+`Context::web_view(id, width, height)` 为系统 WebView 预留一个 flex 布局盒。区域占用布局空间、参与滚动与裁剪，并可逐帧显隐。它不是网页快照，也不是 GPU 纹理：宿主会在 GPU/CPU native UI 像素之上创建一个真实的 wry 子视图。
 
 ```rust
 use myrust_core::ui::{

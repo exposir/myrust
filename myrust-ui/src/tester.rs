@@ -677,6 +677,13 @@ fn command_paints_point(command: &DrawCommand, transform: TransformMatrix, x: f3
             height,
             ..
         } => Rect::new(*x, *y, *width, *height),
+        DrawCommand::BackdropBlur {
+            x,
+            y,
+            width,
+            height,
+            ..
+        } => Rect::new(*x, *y, *width, *height),
         DrawCommand::SvgPath {
             x,
             y,
@@ -763,6 +770,7 @@ fn command_paints_point(command: &DrawCommand, transform: TransformMatrix, x: f3
             )
         }
         DrawCommand::ScissorPush { .. }
+        | DrawCommand::Hole { .. }
         | DrawCommand::ScissorPop
         | DrawCommand::TransformPush { .. }
         | DrawCommand::TransformPop => return false,

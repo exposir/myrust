@@ -1,7 +1,8 @@
 //! Renderer abstraction, backend selection, and CPU-only fallback.
 //!
-//! The [`Renderer`] trait deliberately does not mention wgpu types. The
-//! optional `gpu` feature provides a real wgpu offscreen backend, while
+//! The [`Renderer`] trait deliberately does not mention wgpu types. On
+//! Windows the optional `gpu` feature provides the wgpu offscreen backend;
+//! Linux and macOS use the shared GL and Metal scene renderers instead.
 //! [`SoftwareRenderer`] validates and analyzes display lists without
 //! rasterizing pixels.
 
@@ -12,10 +13,10 @@ use super::paint::{Color, DisplayList, DrawCommand, Rect, Transform};
 
 mod damage;
 
-#[cfg(feature = "gpu")]
+#[cfg(all(feature = "gpu", target_os = "windows"))]
 pub mod gpu_scene;
 
-#[cfg(feature = "gpu")]
+#[cfg(all(feature = "gpu", target_os = "windows"))]
 mod wgpu_backend;
 
 pub use damage::{diff, Damage};
@@ -27,10 +28,10 @@ pub(crate) fn command_device_bounds(
     damage::command_device_bounds(command, transform)
 }
 
-#[cfg(feature = "gpu")]
+#[cfg(all(feature = "gpu", target_os = "windows"))]
 pub use gpu_scene::GpuScene;
 
-#[cfg(feature = "gpu")]
+#[cfg(all(feature = "gpu", target_os = "windows"))]
 pub use wgpu_backend::{GpuInfo, WgpuRenderer};
 
 /// Render-target dimensions in physical pixels.
@@ -59,7 +60,11 @@ impl RenderSize {
 pub enum RendererBackend {
     /// CPU-only display-list analysis; it does not produce pixels.
     Software,
-    /// Optional wgpu offscreen renderer.
+    /// Shared OpenGL ES / WebGL2 instance renderer.
+    Gl,
+    /// macOS Metal instance renderer.
+    Metal,
+    /// Optional Windows wgpu offscreen renderer.
     Wgpu,
 }
 
@@ -68,6 +73,8 @@ impl RendererBackend {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Software => "software",
+            Self::Gl => "gl",
+            Self::Metal => "metal",
             Self::Wgpu => "wgpu",
         }
     }
@@ -84,10 +91,10 @@ impl fmt::Display for RendererBackend {
 pub enum RendererKind {
     /// Use the CPU fallback without touching GPU APIs.
     Software,
-    /// Prefer wgpu and automatically fall back when no usable device exists.
+    /// Prefer the platform GPU renderer and fall back when it is unavailable.
     #[default]
     Auto,
-    /// Require wgpu; return an explicit error when it is unavailable.
+    /// Require wgpu (Windows); other platforms return an explicit error.
     Wgpu,
 }
 
@@ -120,6 +127,10 @@ pub struct CommandCounts {
     pub linear_gradient: usize,
     /// Image count.
     pub image: usize,
+    /// Hole count.
+    pub hole: usize,
+    /// Backdrop-blur effect count.
+    pub backdrop_blur: usize,
     /// Scissor-push state count.
     pub scissor_push: usize,
     /// Scissor-pop state count.
@@ -141,6 +152,8 @@ impl CommandCounts {
             + self.svg_path
             + self.linear_gradient
             + self.image
+            + self.hole
+            + self.backdrop_blur
             + self.scissor_push
             + self.scissor_pop
             + self.transform_push
@@ -169,6 +182,8 @@ impl CommandCounts {
             DrawCommand::Shadow { .. } => {}
             DrawCommand::LinearGradient { .. } => self.linear_gradient += 1,
             DrawCommand::Image { .. } => self.image += 1,
+            DrawCommand::Hole { .. } => self.hole += 1,
+            DrawCommand::BackdropBlur { .. } => self.backdrop_blur += 1,
             DrawCommand::ScissorPush { .. } => self.scissor_push += 1,
             DrawCommand::ScissorPop => self.scissor_pop += 1,
             DrawCommand::TransformPush { .. } => self.transform_push += 1,
@@ -190,6 +205,21 @@ pub struct RenderStats {
     pub draw_calls: usize,
     /// GPU vertices submitted. Always zero for the software backend.
     pub drawn_vertices: usize,
+    /// Instances in the built GPU frame.
+    pub gpu_instances: usize,
+    /// Batches in the built GPU frame.
+    pub gpu_batches: usize,
+    /// Batches whose fragments are guaranteed opaque.
+    pub opaque_batches: usize,
+    /// Batches of each class: general, plain, fill, shadow, glyph, subpixel,
+    /// image.
+    pub class_batches: [usize; 7],
+    /// Commands left out because a later opaque fill covers them whole.
+    pub culled_operations: usize,
+    /// Instances that draw an opaque core.
+    pub opaque_cores: usize,
+    /// Scissor bands split out of instanced draws.
+    pub bands: usize,
     /// Deepest transform stack reached.
     pub max_transform_depth: usize,
     /// Deepest scissor stack reached.
@@ -362,7 +392,7 @@ pub fn create_renderer(
     }
 }
 
-#[cfg(feature = "gpu")]
+#[cfg(all(feature = "gpu", target_os = "windows"))]
 fn create_auto_renderer(size: RenderSize) -> Result<Box<dyn Renderer>, RenderError> {
     match WgpuRenderer::new(size) {
         Ok(renderer) => Ok(Box::new(renderer)),
@@ -374,26 +404,26 @@ fn create_auto_renderer(size: RenderSize) -> Result<Box<dyn Renderer>, RenderErr
     }
 }
 
-#[cfg(not(feature = "gpu"))]
+#[cfg(not(all(feature = "gpu", target_os = "windows")))]
 fn create_auto_renderer(size: RenderSize) -> Result<Box<dyn Renderer>, RenderError> {
     tracing::debug!("myrust-core built without the gpu feature; using software renderer");
     Ok(Box::new(SoftwareRenderer::new(size)))
 }
 
-#[cfg(feature = "gpu")]
+#[cfg(all(feature = "gpu", target_os = "windows"))]
 fn create_wgpu_renderer(size: RenderSize) -> Result<Box<dyn Renderer>, RenderError> {
     WgpuRenderer::new(size).map(|renderer| Box::new(renderer) as Box<dyn Renderer>)
 }
 
-#[cfg(not(feature = "gpu"))]
+#[cfg(not(all(feature = "gpu", target_os = "windows")))]
 fn create_wgpu_renderer(_size: RenderSize) -> Result<Box<dyn Renderer>, RenderError> {
     Err(RenderError::BackendUnavailable {
         backend: "wgpu",
-        reason: "myrust-core was compiled without the gpu feature",
+        reason: "the wgpu backend is only available on Windows; Linux uses GL and macOS uses Metal",
     })
 }
 
-#[cfg(any(feature = "gpu", test))]
+#[cfg(any(all(feature = "gpu", target_os = "windows"), test))]
 fn should_fallback(error: &RenderError) -> bool {
     matches!(
         error,
@@ -416,7 +446,7 @@ fn validate_size(size: RenderSize) -> Result<(), RenderError> {
     }
 }
 
-fn analyze_display_list(display_list: &DisplayList) -> Result<RenderStats, RenderError> {
+pub(crate) fn analyze_display_list(display_list: &DisplayList) -> Result<RenderStats, RenderError> {
     let mut stats = RenderStats {
         total_commands: display_list.len(),
         ..RenderStats::default()
@@ -519,6 +549,20 @@ fn command_bounds(command: &DrawCommand) -> Option<Rect> {
             width,
             height,
             ..
+        }
+        | DrawCommand::Hole {
+            x,
+            y,
+            width,
+            height,
+            ..
+        }
+        | DrawCommand::BackdropBlur {
+            x,
+            y,
+            width,
+            height,
+            ..
         } => Some(Rect::new(*x, *y, *width, *height)),
         DrawCommand::Circle { x, y, radius, .. } => Some(Rect::new(
             *x - *radius,
@@ -575,7 +619,35 @@ pub(crate) fn intersect_rects(current: Rect, next: Rect) -> Rect {
         .unwrap_or_else(|| Rect::new(current.x.max(next.x), current.y.max(next.y), 0.0, 0.0))
 }
 
-/// Affine matrix shared by CPU analysis and the optional wgpu backend.
+/// Puts an axis-aligned box on whole device pixels.
+///
+/// Display lists position some framework borders at half pixels. A 1px ring
+/// there spreads over two rows at half alpha, which reads as a pale, broken
+/// edge. The browser renderer this backend replaces snapped these boxes, so
+/// the GPU and CPU paths apply the same device-space rounding.
+pub(crate) fn snap_axis_aligned_rect(transform: TransformMatrix, rect: Rect) -> Rect {
+    if !transform.is_axis_aligned() {
+        return rect;
+    }
+    let Some(inverse) = transform.inverse() else {
+        return rect;
+    };
+    let top_left = transform.apply(Point::new(rect.x, rect.y));
+    let bottom_right = transform.apply(Point::new(rect.right(), rect.bottom()));
+    let first = inverse.apply(Point::new(top_left.x.round(), top_left.y.round()));
+    let second = inverse.apply(Point::new(
+        bottom_right.x.round(),
+        bottom_right.y.round(),
+    ));
+    Rect::new(
+        first.x,
+        first.y,
+        second.x - first.x,
+        second.y - first.y,
+    )
+}
+
+/// Affine matrix shared by CPU analysis and the GPU scene backends.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct TransformMatrix {
     m11: f32,
@@ -643,6 +715,7 @@ impl TransformMatrix {
     }
 
     /// Applies only the linear part, for direction vectors.
+    #[cfg(feature = "gpu")]
     pub(crate) fn linear(self, point: Point) -> Point {
         Point::new(
             self.m11 * point.x + self.m12 * point.y,
@@ -678,6 +751,23 @@ impl TransformMatrix {
         let x = (self.m11 * self.m11 + self.m21 * self.m21).sqrt();
         let y = (self.m12 * self.m12 + self.m22 * self.m22).sqrt();
         (x + y) / 2.0
+    }
+
+    /// Returns whether the map leaves local coordinates unchanged.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn is_identity(self) -> bool {
+        (self.m11 - 1.0).abs() < 0.0001
+            && self.m12.abs() < 0.0001
+            && self.m21.abs() < 0.0001
+            && (self.m22 - 1.0).abs() < 0.0001
+            && self.tx.abs() < 0.0001
+            && self.ty.abs() < 0.0001
+    }
+
+    /// Returns whether the map keeps axes parallel and unmirrored, so box
+    /// edges can be snapped to whole device pixels.
+    pub(crate) fn is_axis_aligned(self) -> bool {
+        self.m12.abs() < 0.0001 && self.m21.abs() < 0.0001 && self.m11 > 0.0 && self.m22 > 0.0
     }
 
     pub(crate) fn transform_rect(self, rect: Rect) -> Rect {

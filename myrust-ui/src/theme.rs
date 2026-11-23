@@ -69,7 +69,13 @@ impl Default for FontSizes {
     fn default() -> Self {
         Self {
             small: 12.0,
-            body: 14.0,
+            // MyGo's defaultFontSize (ui/theme.go) is 13 on macOS and 14
+            // elsewhere; the native window's body text follows it.
+            body: if cfg!(target_os = "macos") {
+                13.0
+            } else {
+                14.0
+            },
             title: 28.0,
         }
     }
@@ -240,6 +246,10 @@ mod tests {
     #[test]
     fn dark_and_light_themes_have_distinct_backgrounds() {
         assert_ne!(Theme::dark().background, Theme::light().background);
-        assert_eq!(Theme::light().font_sizes.body, 14.0);
+        assert_eq!(
+            Theme::light().font_sizes.body,
+            FontSizes::default().body,
+            "the light theme keeps the platform's default body size"
+        );
     }
 }

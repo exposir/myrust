@@ -65,7 +65,7 @@ pub use ui::{
 };
 #[cfg(feature = "image-decode")]
 pub use ui::{decode_image, ImageDecodeError};
-#[cfg(feature = "gpu")]
+#[cfg(all(feature = "gpu", target_os = "windows"))]
 pub use ui::{GpuInfo, WgpuRenderer};
 pub use webview::{
     ContentLoadType, ContentResourceType, ContentRule, ContentRuleAction, ContentRuleTrigger,

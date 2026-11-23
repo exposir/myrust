@@ -212,7 +212,11 @@ pub fn parse_markdown(source: &str) -> Vec<MarkdownBlock> {
                     }
                     index += 1;
                 }
-                blocks.push(MarkdownBlock::Table { headers, rows, aligns });
+                blocks.push(MarkdownBlock::Table {
+                    headers,
+                    rows,
+                    aligns,
+                });
                 continue;
             }
         }
@@ -254,7 +258,12 @@ fn split_table_row(line: &str) -> Option<Vec<String>> {
     }
     let inner = trimmed.strip_prefix('|').unwrap_or(trimmed);
     let inner = inner.strip_suffix('|').unwrap_or(inner);
-    Some(inner.split('|').map(|cell| cell.trim().to_string()).collect())
+    Some(
+        inner
+            .split('|')
+            .map(|cell| cell.trim().to_string())
+            .collect(),
+    )
 }
 
 fn table_separator(line: &str) -> bool {
@@ -293,7 +302,10 @@ fn unordered_item(line: &str) -> Option<&str> {
 /// Returns the check box state of a task item and its text, the text
 /// unchanged for an item that is not a task.
 fn task_item(text: &str) -> (Option<bool>, &str) {
-    if let Some(rest) = text.strip_prefix("[x] ").or_else(|| text.strip_prefix("[X] ")) {
+    if let Some(rest) = text
+        .strip_prefix("[x] ")
+        .or_else(|| text.strip_prefix("[X] "))
+    {
         return (Some(true), rest);
     }
     if let Some(rest) = text.strip_prefix("[ ] ") {
@@ -462,19 +474,23 @@ mod tests {
             .commands
             .iter()
             .any(|command| matches!(command, DrawCommand::Text { text, .. } if text == "rust")));
-        assert!(frame
-            .display
-            .commands
-            .iter()
-            .any(|command| matches!(command, DrawCommand::Text { text, .. } if text == "let x = 1;")));
+        assert!(frame.display.commands.iter().any(
+            |command| matches!(command, DrawCommand::Text { text, .. } if text == "let x = 1;")
+        ));
     }
 
     #[test]
     fn parses_and_renders_pipe_tables() {
-        let blocks =
-            parse_markdown("| Block | Cost |\n| --- | --- |\n| heading | O(1) |\n| paragraph | O(n) |");
+        let blocks = parse_markdown(
+            "| Block | Cost |\n| --- | --- |\n| heading | O(1) |\n| paragraph | O(n) |",
+        );
         assert_eq!(blocks.len(), 1);
-        let MarkdownBlock::Table { headers, rows, aligns: _ } = &blocks[0] else {
+        let MarkdownBlock::Table {
+            headers,
+            rows,
+            aligns: _,
+        } = &blocks[0]
+        else {
             panic!("table");
         };
         assert_eq!(headers, &["Block".to_string(), "Cost".to_string()]);
@@ -492,9 +508,11 @@ mod tests {
         let frame = context.produce().unwrap();
         assert_eq!(response.blocks, 1);
         for label in ["Block", "Cost", "heading", "O(1)"] {
-            assert!(frame.display.commands.iter().any(
-                |command| matches!(command, DrawCommand::Text { text, .. } if text == label)
-            ));
+            assert!(frame
+                .display
+                .commands
+                .iter()
+                .any(|command| matches!(command, DrawCommand::Text { text, .. } if text == label)));
         }
     }
 
@@ -514,11 +532,12 @@ mod tests {
             .access_nodes
             .iter()
             .any(|node| node.role == Role::Group && node.label == "md"));
+        let title_size = crate::theme::Theme::light().font_sizes.body * 1.6;
         assert!(frame
             .display
             .commands
             .iter()
-            .any(|command| matches!(command, DrawCommand::Text { text, font_size, .. } if text == "Title" && (*font_size - 22.4).abs() < 0.01)));
+            .any(|command| matches!(command, DrawCommand::Text { text, font_size, .. } if text == "Title" && (*font_size - title_size).abs() < 0.01)));
         assert!(frame
             .display
             .commands

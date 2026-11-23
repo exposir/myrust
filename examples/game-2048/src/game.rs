@@ -404,6 +404,33 @@ mod tests {
     }
 
     #[test]
+    fn opening_deal_can_leave_a_direction_with_nothing_to_do() {
+        // The demo seeds a fresh board from the host clock and adds two
+        // random tiles. With both tiles already flush against one edge, a
+        // first move toward that edge is a valid no-op: the input arrives,
+        // the board is unchanged, and the demo probe stays at zero. The
+        // functional suite must not assume a random deal can move right.
+        let mut right_noops = 0;
+        let mut left_noops = 0;
+        let mut first_right_noop = None;
+        for seed in 0..4096_u64 {
+            let mut right = Game::new(Pcg32::new(seed, 0x9e37_79b9_7f4a_7c15));
+            if !right.move_dir(Direction::Right).0 {
+                right_noops += 1;
+                first_right_noop.get_or_insert(seed);
+            }
+            let mut left = Game::new(Pcg32::new(seed, 0x9e37_79b9_7f4a_7c15));
+            if !left.move_dir(Direction::Left).0 {
+                left_noops += 1;
+            }
+        }
+        eprintln!(
+            "opening deals with no move: right {right_noops}/4096 (first seed {first_right_noop:?}), left {left_noops}/4096"
+        );
+        assert!(right_noops > 0, "right must be a no-op for some deals");
+    }
+
+    #[test]
     fn test_move_row() {
         struct TestCase {
             name: &'static str,

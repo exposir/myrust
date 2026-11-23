@@ -51,7 +51,7 @@ harness.compare_or_update("ready-page", &image, GoldenTolerance::EXACT)?;
 
 The checked-in corpus covers a complete control page, text, a shadow and a partial-damage replay. Run normal tests to compare. Set `UPDATE_GOLDEN=1` to rewrite the expected PNGs explicitly. A mismatch writes a sibling ending in `.actual.png`. `GoldenTolerance` controls the largest channel delta and the fraction of pixels allowed outside it; exact CPU goldens use zero tolerance.
 
-When the `gpu` feature is compiled and an adapter exists, `capture_gpu` renders the same display list through offscreen wgpu and reads it back. Without an adapter the GPU tests skip. GPU parity uses `GoldenTolerance::ANTIALIASED` because CPU and GPU antialias glyph and path edges differently.
+When the `gpu` feature is compiled, `capture_gpu` renders the same display list through the platform offscreen GPU renderer (GL on Linux, Metal on macOS, wgpu on Windows) and reads it back. Without an adapter the GPU tests skip. GPU parity uses `GoldenTolerance::ANTIALIASED` because CPU and GPU antialias glyph and path edges differently. Golden images are per-platform on macOS because CoreText glyph masks differ from the Linux font stack; text-free scenes still match exactly.
 
 ## Benchmark fixtures
 

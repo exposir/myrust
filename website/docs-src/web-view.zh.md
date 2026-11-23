@@ -81,7 +81,7 @@ Page source、history、IPC、session 与 file drop 属于 `myrust-core` WebView
 
 ## Limits
 
-没有把网页快照进 wgpu 纹理、WebView 上的 native overlay、共享焦点/按键路由、DisplayList transform/旋转，也没有已有区域视图之间的运行时 restack。多个区域按 `z_order` 创建；该顺序变化不会改变平台堆叠。
+没有把网页快照进 GPU 纹理、WebView 上的 native overlay、共享焦点/按键路由、DisplayList transform/旋转，也没有已有区域视图之间的运行时 restack。多个区域按 `z_order` 创建；该顺序变化不会改变平台堆叠。
 
 创建失败或不支持的 target 会通过 `App::native_ui_last_error` 显式暴露；窗口继续渲染 native UI 内容，不会假装页面存在。WASM/browser 构建只记录区域几何，不创建 native view。
 

@@ -8,7 +8,16 @@ description = "Platform-neutral immediate-mode UI for myrust"
 
 [features]
 default = []
-gpu = ["dep:wgpu", "dep:tokio"]
+gpu = [
+    "dep:wgpu",
+    "dep:tokio",
+    "dep:glow",
+    "dep:khronos-egl",
+    "dep:wasm-bindgen",
+    "dep:wasm-bindgen-futures",
+    "dep:js-sys",
+    "dep:web-sys",
+]
 image-decode = ["dep:image"]
 
 [dependencies]
@@ -25,14 +34,55 @@ image = { workspace = true, optional = true }
 serde.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
-tokio = { workspace = true, optional = true }
 unicode-bidi.workspace = true
 unicode-linebreak.workspace = true
 unicode-segmentation.workspace = true
-wgpu = { workspace = true, optional = true }
 writeable.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+glow = { version = "0.17.0", optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 dark-light.workspace = true
 sys-locale.workspace = true
+tokio = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+wgpu = { workspace = true, optional = true, features = ["std", "parking_lot", "dx12", "wgsl"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.5"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSFont", "NSFontDescriptor", "objc2-core-foundation", "objc2-core-text"] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "alloc", "CFArray", "CFAttributedString", "CFBundle", "CFCGTypes", "CFData", "CFDictionary", "CFError", "CFNumber", "CFRunLoop", "CFSet", "CFString", "CFURL"] }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGAffineTransform", "CGBitmapContext", "CGColor", "CGColorSpace", "CGContext", "CGFont", "CGGeometry", "CGImage"] }
+objc2-core-text = { version = "0.3.2", default-features = false, features = ["std", "CTFont", "CTFontDescriptor", "CTFontManager", "CTFontTraits", "CTLine", "CTParagraphStyle", "CTRun", "CTRunDelegate", "CTStringAttributes", "CTTypesetter", "objc2-core-graphics"] }
+objc2-metal = { version = "0.3.2", default-features = false, features = ["MTLAllocation", "MTLBlitCommandEncoder", "MTLBuffer", "MTLCommandBuffer", "MTLCommandEncoder", "MTLCommandQueue", "MTLDevice", "MTLDrawable", "MTLLibrary", "MTLPixelFormat", "MTLRenderCommandEncoder", "MTLRenderPass", "MTLRenderPipeline", "MTLResource", "MTLTexture", "MTLTypes"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSString"] }
+objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["CALayer", "CAMetalLayer", "CATransaction", "objc2-core-foundation", "objc2-core-graphics", "objc2-metal"] }
+
+[target.'cfg(all(not(target_arch = "wasm32"), target_os = "linux"))'.dependencies]
+cairo-rs = { workspace = true }
+khronos-egl = { version = "6.0.0", features = ["dynamic"], optional = true }
+libc = "0.2"
+pango = { workspace = true }
+x11-dl = { version = "2" }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = { version = "0.2.130", optional = true }
+wasm-bindgen-futures = { version = "0.4.80", optional = true }
+js-sys = { version = "0.3.107", optional = true }
+web-sys = { version = "0.3.107", optional = true, features = [
+    "CanvasRenderingContext2d",
+    "Document",
+    "Element",
+    "FontFace",
+    "FontFaceSet",
+    "HtmlCanvasElement",
+    "ImageData",
+    "OffscreenCanvas",
+    "OffscreenCanvasRenderingContext2d",
+    "TextMetrics",
+    "WebGl2RenderingContext",
+    "WebGlContextAttributes",
+    "Window",
+] }

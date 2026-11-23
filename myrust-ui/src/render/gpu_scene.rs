@@ -22,7 +22,7 @@ use wgpu::{
 };
 
 use super::{Damage, RenderError, RenderSize, RenderStats, TransformMatrix};
-use crate::font::{default_font, FontFace};
+use crate::font::FontFace;
 use crate::image::{ImageFormat, ImageHandle, ImageTextureKey};
 use crate::layout::Point;
 use crate::paint::{
@@ -746,6 +746,7 @@ pub struct GpuScene {
     batches: Vec<Batch>,
     active_scissor: Option<(u32, u32, u32, u32)>,
     active_image: Option<ImageTextureKey>,
+    unsupported_commands: usize,
 }
 
 impl GpuScene {
@@ -841,6 +842,7 @@ impl GpuScene {
             batches: Vec::new(),
             active_scissor: None,
             active_image: None,
+            unsupported_commands: 0,
         };
         scene.ensure_bind_groups();
         scene
@@ -864,6 +866,7 @@ impl GpuScene {
         self.batches.clear();
         self.active_scissor = None;
         self.active_image = None;
+        self.unsupported_commands = 0;
 
         let mut full = damage.is_full();
         if !full && damage.rects().is_empty() {
@@ -978,6 +981,7 @@ impl GpuScene {
         }
         stats.draw_calls = self.batches.len();
         stats.drawn_vertices = self.instances.len() / FLOATS * 4;
+        stats.unsupported_commands += self.unsupported_commands;
         Ok(stats)
     }
 
@@ -1426,6 +1430,9 @@ impl GpuScene {
                 *blur,
                 *color,
             ),
+            DrawCommand::Hole { .. } | DrawCommand::BackdropBlur { .. } => {
+                self.unsupported_commands += 1;
+            }
             DrawCommand::Image { .. }
             | DrawCommand::ScissorPush { .. }
             | DrawCommand::ScissorPop

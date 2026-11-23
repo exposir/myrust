@@ -70,7 +70,7 @@ There is no per-window close-request veto, close animation or “hide instead of
 
 ## Embedded WebViews
 
-`Context::web_view(id, width, height)` reserves a flex-layout box for a system WebView. The region takes layout space, participates in scrolling and clipping, and can be shown or hidden per frame. It is not an HTML snapshot and not a wgpu texture: the host creates a real wry child view above the GPU/CPU native UI pixels.
+`Context::web_view(id, width, height)` reserves a flex-layout box for a system WebView. The region takes layout space, participates in scrolling and clipping, and can be shown or hidden per frame. It is not an HTML snapshot and not a GPU texture: the host creates a real wry child view above the GPU/CPU native UI pixels.
 
 ```rust
 use myrust_core::ui::{

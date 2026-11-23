@@ -45,8 +45,8 @@ impl Damage {
         &self.rects
     }
 
-    /// Builds partial damage from explicit rectangles, for tests.
-    #[cfg(test)]
+    /// Builds partial damage from explicit rectangles, for GPU tests.
+    #[cfg(all(test, feature = "gpu"))]
     pub(crate) fn partial(rects: Vec<Rect>) -> Self {
         Self { rects, full: false }
     }
@@ -209,6 +209,20 @@ pub(crate) fn op_bounds(command: &DrawCommand) -> Option<Rect> {
             width,
             height,
             ..
+        }
+        | DrawCommand::Hole {
+            x,
+            y,
+            width,
+            height,
+            ..
+        }
+        | DrawCommand::BackdropBlur {
+            x,
+            y,
+            width,
+            height,
+            ..
         } => Some(Rect::new(*x, *y, *width, *height)),
         DrawCommand::Circle { x, y, radius, .. } => Some(Rect::new(
             x - radius,
@@ -352,7 +366,7 @@ fn text_bounds(
     let maximum = max_width
         .filter(|width| width.is_finite() && *width > 0.0)
         .map(|width| width.max(0.0));
-    let (widest, height, start_x) = if let Some(layout) =
+    let (mut widest, height, start_x) = if let Some(layout) =
         layout_text_shaped(text, font_size, maximum, alignment, mono)
     {
         (
@@ -369,6 +383,15 @@ fn text_bounds(
         let height = lines.iter().map(|line| line.line_height).sum();
         (widest, height, x)
     };
+    // Browser engines measure grapheme clusters with the page's fonts, which
+    // can be wider than the portable shaping stack for CJK, RTL and emoji.
+    // The damage rectangle must cover what the active engine paints.
+    let fallback = text
+        .chars()
+        .filter(|character| !character.is_ascii())
+        .count() as f32
+        * font_size;
+    widest += fallback;
     // Real advances bound the glyph origins; antialiasing and the italic
     // shear can paint a little past them.
     let horizontal = 2.0 + if italic { font_size * 0.35 } else { 0.0 };

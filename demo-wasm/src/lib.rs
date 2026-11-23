@@ -40,6 +40,9 @@ use myrust_ui::{
 };
 use myrust_ui::ClipboardProvider;
 
+#[cfg(target_arch = "wasm32")]
+mod web;
+
 thread_local! {
     static APP: RefCell<Option<DemoApp>> = const { RefCell::new(None) };
     static COMMAND_BUFFER: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
@@ -55,6 +58,10 @@ thread_local! {
     /// an input method shows its candidates at the caret, as MyGo's web
     /// surface does (`internal/web/surface.go` SetTextInput).
     static TEXT_INPUT: Cell<[f32; 4]> = const { Cell::new([0.0; 4]) };
+    /// Selection byte range of the focused text field, or `-1, -1`.
+    static TEXT_SELECTION: Cell<[f32; 2]> = const { Cell::new([-1.0; 2]) };
+    /// Bounds of the focused text field in CSS pixels.
+    static TEXT_BOUNDS: Cell<[f32; 4]> = const { Cell::new([0.0; 4]) };
     /// Clipboard text handed across the synchronous wasm boundary. JavaScript
     /// fills it before invoking paste and reads it after copy/cut.
     static CLIPBOARD: RefCell<myrust_ui::MemoryClipboard> =
@@ -1050,6 +1057,10 @@ impl DemoApp {
         // whole window, so the preview's padding would leave a white frame.
         .with_preview(!matches!(slug, 84..=86));
         let _ = ui.set_clipboard_provider(WasmClipboard);
+        #[cfg(target_arch = "wasm32")]
+        if let Ok(engine) = myrust_ui::text::canvas_js::CanvasEngine::new() {
+            let _ = ui.set_text_engine(Box::new(engine));
+        }
         Self {
             slug,
             ui,
@@ -1784,6 +1795,42 @@ fn serialize_commands(commands: &[DrawCommand], dpr: f32, font: Option<&FontFace
                 buffer.extend_from_slice(&(data.pixels().len() as u32).to_le_bytes());
                 buffer.extend_from_slice(data.pixels());
             }
+            DrawCommand::Hole { x, y, width, height, radius } => {
+                buffer.push(13);
+                for value in [*x, *y, *width, *height] {
+                    buffer.extend_from_slice(&value.to_le_bytes());
+                }
+                for value in [
+                    radius.top_left,
+                    radius.top_right,
+                    radius.bottom_right,
+                    radius.bottom_left,
+                ] {
+                    buffer.extend_from_slice(&value.to_le_bytes());
+                }
+            }
+            DrawCommand::BackdropBlur {
+                x,
+                y,
+                width,
+                height,
+                radius,
+                blur,
+            } => {
+                buffer.push(14);
+                for value in [*x, *y, *width, *height] {
+                    buffer.extend_from_slice(&value.to_le_bytes());
+                }
+                for value in [
+                    radius.top_left,
+                    radius.top_right,
+                    radius.bottom_right,
+                    radius.bottom_left,
+                ] {
+                    buffer.extend_from_slice(&value.to_le_bytes());
+                }
+                buffer.extend_from_slice(&blur.to_le_bytes());
+            }
         }
     }
     buffer
@@ -1811,7 +1858,7 @@ pub extern "C" fn demo_render(slug: u32, width: f32, height: f32, dpr: f32) -> u
             wants.set(if frame.needs_animation_frame { 1 } else { 0 })
         });
         TEXT_INPUT.with(|slot| {
-            slot.set(match frame.text_input {
+            slot.set(match frame.text_input.as_ref() {
                 Some(field) => [
                     1.0,
                     field.cursor_x,
@@ -1821,8 +1868,27 @@ pub extern "C" fn demo_render(slug: u32, width: f32, height: f32, dpr: f32) -> u
                 None => [0.0; 4],
             })
         });
+        TEXT_SELECTION.with(|slot| {
+            slot.set(match frame.text_input.as_ref().and_then(|field| field.selection) {
+                Some((start, end)) => [start as f32, end as f32],
+                None => [-1.0, -1.0],
+            })
+        });
+        TEXT_BOUNDS.with(|slot| {
+            slot.set(match frame.text_input.as_ref() {
+                Some(field) => [
+                    field.bounds.x,
+                    field.bounds.y,
+                    field.bounds.width,
+                    field.bounds.height,
+                ],
+                None => [0.0; 4],
+            })
+        });
         let bytes = serialize_commands(&frame.display.commands, dpr, ui_font.as_deref());
         COMMAND_BUFFER.with(|buffer| *buffer.borrow_mut() = bytes);
+        #[cfg(target_arch = "wasm32")]
+        web::present(&frame.display);
         true
     });
     if !rendered {
@@ -1861,6 +1927,24 @@ pub extern "C" fn demo_caret_y() -> f32 {
 #[no_mangle]
 pub extern "C" fn demo_caret_height() -> f32 {
     TEXT_INPUT.with(|slot| slot.get()[3])
+}
+
+/// Selection start byte of the focused text field, or -1 when there is none.
+#[no_mangle]
+pub extern "C" fn demo_text_selection_start() -> f32 {
+    TEXT_SELECTION.with(|slot| slot.get()[0])
+}
+
+/// Selection end byte of the focused text field, or -1 when there is none.
+#[no_mangle]
+pub extern "C" fn demo_text_selection_end() -> f32 {
+    TEXT_SELECTION.with(|slot| slot.get()[1])
+}
+
+/// Bounds of the focused text field: x, y, width, height in CSS pixels.
+#[no_mangle]
+pub extern "C" fn demo_text_bounds(index: u32) -> f32 {
+    TEXT_BOUNDS.with(|slot| slot.get().get(index as usize).copied().unwrap_or(0.0))
 }
 
 /// Returns 1 when the last frame asked for another one, so the page can
@@ -2995,27 +3079,6 @@ fn primitives_demo(context: &mut Context, value: &Rc<RefCell<String>>, probe: &R
         )
         .font_size(12.0)
         .color(theme.muted);
-    });
-}
-
-/// One row of a form, as MyGo's Field inside a Form (`ui/form.go`
-/// coreField): the label right-aligned in a column as wide as the widest
-/// label, then a Space(3) gap, then the control, baseline-aligned.
-fn field_row<F: FnOnce(&mut Context)>(
-    context: &mut Context,
-    label: &str,
-    label_width: f32,
-    content: F,
-) {
-    row(context).gap(12.0).align(AlignItems::FlexStart).children(|context| {
-        column(context)
-            .width(label_width)
-            .align(AlignItems::FlexEnd)
-            .padding_y(6.0)
-            .children(|context| {
-                text(context, label);
-            });
-        content(context);
     });
 }
 
@@ -6085,7 +6148,7 @@ fn popover_demo(context: &mut Context, state: &Rc<RefCell<PopoverDemoState>>, pr
             if trigger.clicked {
                 demo.open = !demo.open;
             }
-            let mut open = demo.open;
+            let open = demo.open;
             let (mut width, mut height, mut radius) =
                 (demo.width, demo.height, demo.radius);
             if open {

@@ -93,10 +93,12 @@ impl fmt::Debug for NativeUi {
 impl NativeUi {
     /// Creates immediate-mode UI from a per-frame render callback.
     pub fn new(render: impl FnMut(&mut Context) + 'static) -> Self {
+        let mut context = Context::new(Size::new(1.0, 1.0));
+        context.set_text_engine(super::text::platform_text_engine());
         Self {
             runtime: Rc::new(RefCell::new(NativeRuntime {
                 render: Box::new(render),
-                context: Context::new(Size::new(1.0, 1.0)),
+                context,
                 last_size: Size::new(1.0, 1.0),
             })),
             input_queue: Rc::new(RefCell::new(Vec::new())),
@@ -166,6 +168,22 @@ impl NativeUi {
             .try_borrow_mut()
             .map_err(|_| NativeUiError::Busy)?;
         runtime.context.set_clipboard_provider(clipboard);
+        Ok(())
+    }
+
+    /// Installs the text engine used for caret, selection and hit-test geometry.
+    ///
+    /// Pass the same engine implementation the renderer shapes with so editing
+    /// and drawing share advances.
+    pub fn set_text_engine(
+        &self,
+        engine: Box<dyn super::text::engine::TextEngine>,
+    ) -> Result<(), NativeUiError> {
+        let mut runtime = self
+            .runtime
+            .try_borrow_mut()
+            .map_err(|_| NativeUiError::Busy)?;
+        runtime.context.set_text_engine(engine);
         Ok(())
     }
 

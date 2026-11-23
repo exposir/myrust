@@ -6,6 +6,18 @@
 //! deterministic [`ApproximateMeasurer`] remains only for environments with
 //! no font at all.
 
+#[path = "text/engine.rs"]
+pub mod engine;
+#[cfg(all(target_arch = "wasm32", feature = "gpu"))]
+#[path = "text/canvas_js.rs"]
+pub mod canvas_js;
+#[cfg(all(target_os = "linux", not(target_arch = "wasm32")))]
+#[path = "text/pango_linux.rs"]
+pub mod pango_linux;
+#[cfg(all(target_os = "macos", not(target_arch = "wasm32")))]
+#[path = "text/coretext_macos.rs"]
+pub mod coretext_macos;
+
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -20,6 +32,34 @@ use unicode_linebreak::{linebreaks, BreakOpportunity};
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::font::{default_font_stack, FontFace, FontStack, ShapedGlyph};
+
+/// Returns the production text engine for this platform.
+///
+/// Linux natives use Pango/Cairo and macOS natives use CoreText. Platforms
+/// without a native engine, hosts where it cannot initialize, and the
+/// deterministic test path use the rustybuzz/ab_glyph portable engine.
+pub fn platform_text_engine() -> Box<dyn engine::TextEngine> {
+    platform_text_engine_option().unwrap_or_else(|| Box::new(engine::PortableEngine::new()))
+}
+
+/// Returns the platform text engine when its native stack initializes.
+pub fn platform_text_engine_option() -> Option<Box<dyn engine::TextEngine>> {
+    #[cfg(all(target_os = "linux", not(target_arch = "wasm32")))]
+    {
+        match pango_linux::PangoEngine::new() {
+            Ok(engine) => return Some(Box::new(engine)),
+            Err(error) => tracing::warn!(%error, "Pango text engine unavailable; using portable"),
+        }
+    }
+    #[cfg(all(target_os = "macos", not(target_arch = "wasm32")))]
+    {
+        match coretext_macos::CoreTextEngine::new() {
+            Ok(engine) => return Some(Box::new(engine)),
+            Err(error) => tracing::warn!(%error, "CoreText text engine unavailable; using portable"),
+        }
+    }
+    None
+}
 
 /// Text metrics in logical pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]

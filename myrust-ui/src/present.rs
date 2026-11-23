@@ -27,6 +27,10 @@ use super::render::{
 };
 use super::svg::{parse_svg_path, SvgContour};
 use super::text::{layout_text_with_stack, TextLayout};
+use super::text::engine::{
+    join_alpha_glyphs, BaseDirection, GlyphMask, GlyphMaskFormat, GlyphRequest, JoinedGlyph,
+    ShapeRequest, TextEngine, TextStyle,
+};
 
 const DEFAULT_GLYPH_CACHE_CAPACITY: usize = 4096;
 
@@ -175,6 +179,9 @@ pub struct CpuFrame {
     pub height: u32,
     /// Packed RGB pixels in row-major order.
     pub pixels: Vec<u32>,
+    /// Straight alpha per pixel, row-major. Holes clear coverage without
+    /// changing the stored color, as the GPU's zero-source blend does.
+    pub alpha: Vec<u8>,
     /// Command counts consumed while drawing.
     pub command_counts: CommandCounts,
     /// Image commands whose source carried no decoded pixels.
@@ -224,6 +231,8 @@ impl CpuRasterizer {
             false,
             None,
             None,
+            None,
+            None,
         )
         .map(|(frame, _)| frame)
     }
@@ -239,7 +248,7 @@ impl CpuRasterizer {
         font: Option<Arc<FontFace>>,
     ) -> Result<CpuFrame, RasterError> {
         let stack = font.map(|font| Arc::new(FontStack::new(font, None, Vec::new())));
-        Self::rasterize_inner(display_list, size, background, stack, false, None, None)
+        Self::rasterize_inner(display_list, size, background, stack, false, None, None, None, None)
             .map(|(frame, _)| frame)
     }
 
@@ -252,7 +261,17 @@ impl CpuRasterizer {
         font: Option<Arc<FontFace>>,
     ) -> Result<(CpuFrame, Vec<TextRenderCommand>), RasterError> {
         let stack = font.map(|font| Arc::new(FontStack::new(font, None, Vec::new())));
-        Self::rasterize_inner(display_list, size, background, stack, true, None, None)
+        Self::rasterize_inner(
+            display_list,
+            size,
+            background,
+            stack,
+            true,
+            None,
+            None,
+            None,
+            None,
+        )
     }
 
     /// Reuses `previous` pixels and redraws only `damage` rectangles.
@@ -277,6 +296,109 @@ impl CpuRasterizer {
         )
     }
 
+    /// Rasterizes with a platform text engine for shaping, measurement and
+    /// glyph masks. Fallback text rendering is not used on this path.
+    pub fn rasterize_with_engine(
+        display_list: &DisplayList,
+        size: RenderSize,
+        background: Color,
+        engine: &mut dyn TextEngine,
+    ) -> Result<CpuFrame, RasterError> {
+        Self::rasterize_inner(
+            display_list,
+            size,
+            background,
+            None,
+            false,
+            None,
+            None,
+            None,
+            Some(engine),
+        )
+        .map(|(frame, _)| frame)
+    }
+
+    /// Reuses `previous` pixels and redraws only `damage` rectangles with a
+    /// platform text engine.
+    pub fn rasterize_damaged_with_engine(
+        previous: &CpuFrame,
+        display_list: &DisplayList,
+        size: RenderSize,
+        background: Color,
+        damage: &Damage,
+        engine: &mut dyn TextEngine,
+    ) -> Result<CpuFrame, RasterError> {
+        if previous.width != size.width
+            || previous.height != size.height
+            || damage.is_full()
+        {
+            return Self::rasterize_inner(
+                display_list,
+                size,
+                background,
+                None,
+                false,
+                None,
+                None,
+                None,
+                Some(&mut *engine),
+            )
+            .map(|(frame, _)| frame);
+        }
+        if damage.is_empty() {
+            let mut frame = previous.clone();
+            frame.command_counts = CommandCounts::default();
+            frame.rasterized_pixels = 0;
+            frame.glyph_cache_hits = 0;
+            frame.glyph_cache_misses = 0;
+            return Ok(frame);
+        }
+        let mut pixels = previous.pixels.clone();
+        let mut alpha = previous.alpha.clone();
+        let mut total_counts = CommandCounts::default();
+        let mut rasterized_pixels = 0_u64;
+        let mut unsupported_commands = 0_usize;
+        let mut unsupported_glyphs = 0_usize;
+        let mut glyph_cache_hits = 0_u64;
+        let mut glyph_cache_misses = 0_u64;
+        for rect in damage.rects() {
+            clear_pixels(&mut pixels, size.width, *rect, background);
+            clear_alpha(&mut alpha, size.width, *rect, background.a);
+            let filtered = prefilter_display(display_list, *rect);
+            let (frame, _) = Self::rasterize_inner(
+                &filtered,
+                size,
+                background,
+                None,
+                false,
+                Some(pixels),
+                Some(alpha),
+                Some(*rect),
+                Some(&mut *engine),
+            )?;
+            pixels = frame.pixels;
+            alpha = frame.alpha;
+            add_counts(&mut total_counts, frame.command_counts);
+            rasterized_pixels += frame.rasterized_pixels;
+            unsupported_commands += frame.unsupported_commands;
+            unsupported_glyphs += frame.unsupported_glyphs;
+            glyph_cache_hits += frame.glyph_cache_hits;
+            glyph_cache_misses += frame.glyph_cache_misses;
+        }
+        Ok(CpuFrame {
+            width: size.width,
+            height: size.height,
+            pixels,
+            alpha,
+            command_counts: total_counts,
+            unsupported_commands,
+            unsupported_glyphs,
+            rasterized_pixels,
+            glyph_cache_hits,
+            glyph_cache_misses,
+        })
+    }
+
     fn rasterize_damaged_inner(
         previous: &CpuFrame,
         display_list: &DisplayList,
@@ -289,7 +411,18 @@ impl CpuRasterizer {
             || previous.height != size.height
             || damage.is_full()
         {
-            return Self::rasterize(display_list, size, background);
+            return Self::rasterize_inner(
+                display_list,
+                size,
+                background,
+                default_font_stack(),
+                false,
+                None,
+                None,
+                None,
+                None,
+            )
+            .map(|(frame, _)| frame);
         }
         if damage.is_empty() {
             let mut frame = previous.clone();
@@ -300,6 +433,7 @@ impl CpuRasterizer {
             return Ok(frame);
         }
         let mut pixels = previous.pixels.clone();
+        let mut alpha = previous.alpha.clone();
         let mut total_counts = CommandCounts::default();
         let mut rasterized_pixels = 0_u64;
         let mut unsupported_commands = 0_usize;
@@ -308,6 +442,7 @@ impl CpuRasterizer {
         let mut glyph_cache_misses = 0_u64;
         for rect in damage.rects() {
             clear_pixels(&mut pixels, size.width, *rect, background);
+            clear_alpha(&mut alpha, size.width, *rect, background.a);
             let filtered;
             let display = if prefilter {
                 filtered = prefilter_display(display_list, *rect);
@@ -322,9 +457,12 @@ impl CpuRasterizer {
                 default_font_stack(),
                 false,
                 Some(pixels),
+                Some(alpha),
                 Some(*rect),
+                None,
             )?;
             pixels = frame.pixels;
+            alpha = frame.alpha;
             add_counts(&mut total_counts, frame.command_counts);
             rasterized_pixels += frame.rasterized_pixels;
             unsupported_commands += frame.unsupported_commands;
@@ -336,6 +474,7 @@ impl CpuRasterizer {
             width: size.width,
             height: size.height,
             pixels,
+            alpha,
             command_counts: total_counts,
             unsupported_commands,
             unsupported_glyphs,
@@ -345,6 +484,7 @@ impl CpuRasterizer {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn rasterize_inner(
         display_list: &DisplayList,
         size: RenderSize,
@@ -352,7 +492,9 @@ impl CpuRasterizer {
         stack: Option<Arc<FontStack>>,
         collect_text: bool,
         pixels: Option<Vec<u32>>,
+        alpha: Option<Vec<u8>>,
         base_scissor: Option<Rect>,
+        engine: Option<&mut dyn TextEngine>,
     ) -> Result<(CpuFrame, Vec<TextRenderCommand>), RasterError> {
         if size.is_empty() {
             return Err(RasterError::InvalidSize {
@@ -361,9 +503,12 @@ impl CpuRasterizer {
             });
         }
         let glyph_stats_before = glyph_cache_stats();
-        let mut canvas = Canvas::new(size, background, stack);
+        let mut canvas = Canvas::new(size, background, stack, engine);
         if let Some(pixels) = pixels {
             canvas.pixels = pixels;
+        }
+        if let Some(alpha) = alpha {
+            canvas.alpha = alpha;
         }
         canvas.collect_text_only = collect_text;
         let mut transform = TransformMatrix::IDENTITY;
@@ -411,6 +556,23 @@ impl CpuRasterizer {
                     max_width,
                     alignment,
                 } => {
+                    if canvas.text_engine.is_some() {
+                        canvas.draw_text_engine(
+                            transform,
+                            scissor,
+                            Point::new(*x, *y),
+                            text,
+                            *font_size,
+                            *weight,
+                            *italic,
+                            *mono,
+                            family.as_deref(),
+                            *color,
+                            *max_width,
+                            *alignment,
+                        );
+                        continue;
+                    }
                     let layout = canvas.stack.as_ref().and_then(|stack| {
                         layout_text_with_stack(
                             stack,
@@ -492,6 +654,8 @@ impl CpuRasterizer {
                     }
                 }
                 DrawCommand::SvgPath {
+                    x,
+                    y,
                     path,
                     fill,
                     stroke,
@@ -500,12 +664,19 @@ impl CpuRasterizer {
                 } => {
                     let outline = parse_svg_path(path);
                     if let Some(fill) = fill {
-                        canvas.fill_contours(transform, scissor, &outline.contours, *fill);
+                        canvas.fill_contours(
+                            transform,
+                            scissor,
+                            Point::new(*x, *y),
+                            &outline.contours,
+                            *fill,
+                        );
                     }
                     if let Some(stroke) = stroke {
                         canvas.stroke_contours(
                             transform,
                             scissor,
+                            Point::new(*x, *y),
                             &outline.contours,
                             *stroke_width,
                             *stroke,
@@ -621,6 +792,31 @@ impl CpuRasterizer {
                         *end,
                         stops,
                     ),
+                    DrawCommand::Hole {
+                        x,
+                        y,
+                        width,
+                        height,
+                        radius,
+                    } => canvas.hole_rounded_rect(
+                        transform,
+                        scissor,
+                        Rect::new(*x, *y, *width, *height),
+                        *radius,
+                    ),
+                    DrawCommand::BackdropBlur {
+                        x,
+                        y,
+                        width,
+                        height,
+                        blur,
+                        ..
+                    } => canvas.blur_backdrop(
+                        transform,
+                        scissor,
+                        Rect::new(*x, *y, *width, *height),
+                        *blur,
+                    ),
                     _ => {}
                 },
             }
@@ -634,6 +830,7 @@ impl CpuRasterizer {
                 width: size.width,
                 height: size.height,
                 pixels: canvas.pixels,
+                alpha: canvas.alpha,
                 command_counts: canvas.command_counts,
                 unsupported_commands,
                 unsupported_glyphs: canvas.unsupported_glyphs,
@@ -657,10 +854,11 @@ impl CpuRasterizer {
     }
 }
 
-struct Canvas {
+struct Canvas<'a> {
     width: u32,
     height: u32,
     pixels: Vec<u32>,
+    alpha: Vec<u8>,
     command_counts: CommandCounts,
     unsupported_glyphs: usize,
     unsupported_images: usize,
@@ -668,16 +866,23 @@ struct Canvas {
     stack: Option<Arc<FontStack>>,
     text_commands: Vec<TextRenderCommand>,
     collect_text_only: bool,
+    text_engine: Option<&'a mut dyn TextEngine>,
 }
 
-impl Canvas {
-    fn new(size: RenderSize, background: Color, stack: Option<Arc<FontStack>>) -> Self {
+impl<'a> Canvas<'a> {
+    fn new(
+        size: RenderSize,
+        background: Color,
+        stack: Option<Arc<FontStack>>,
+        text_engine: Option<&'a mut dyn TextEngine>,
+    ) -> Self {
         let packed = pack_color(background);
         let font = stack.as_ref().map(|stack| stack.sans().clone());
         Self {
             width: size.width,
             height: size.height,
             pixels: vec![packed; size.width as usize * size.height as usize],
+            alpha: vec![background.a; size.width as usize * size.height as usize],
             command_counts: CommandCounts::default(),
             unsupported_glyphs: 0,
             unsupported_images: 0,
@@ -685,6 +890,7 @@ impl Canvas {
             stack,
             text_commands: Vec::new(),
             collect_text_only: false,
+            text_engine,
         }
     }
 
@@ -695,6 +901,10 @@ impl Canvas {
         rect: Rect,
         color: Color,
     ) {
+        let rect = crate::render::snap_axis_aligned_rect(transform, rect);
+        if rect.width <= 0.0 || rect.height <= 0.0 {
+            return;
+        }
         let corners = [
             transform.apply(Point::new(rect.x, rect.y)),
             transform.apply(Point::new(rect.right(), rect.y)),
@@ -720,6 +930,77 @@ impl Canvas {
         self.fill_triangle(
             transform, scissor, corners[0], corners[2], corners[3], [color; 3],
         );
+    }
+
+    fn blur_backdrop(
+        &mut self,
+        transform: TransformMatrix,
+        scissor: Option<Rect>,
+        rect: Rect,
+        blur: f32,
+    ) {
+        let device = transform.transform_rect(rect);
+        let mut min_x = device.x.floor().max(0.0) as u32;
+        let mut min_y = device.y.floor().max(0.0) as u32;
+        let mut max_x = device.right().ceil().min(self.width as f32) as u32;
+        let mut max_y = device.bottom().ceil().min(self.height as f32) as u32;
+        if let Some(clip) = scissor {
+            min_x = min_x.max(clip.x.max(0.0).floor() as u32);
+            min_y = min_y.max(clip.y.max(0.0).floor() as u32);
+            max_x = max_x.min(clip.right().ceil().clamp(0.0, self.width as f32) as u32);
+            max_y = max_y.min(clip.bottom().ceil().clamp(0.0, self.height as f32) as u32);
+        }
+        if min_x >= max_x || min_y >= max_y {
+            return;
+        }
+        let radius = (blur.max(0.0) * transform.scale_factor()).round() as i32;
+        if radius <= 0 {
+            return;
+        }
+        let width = (max_x - min_x) as usize;
+        let height = (max_y - min_y) as usize;
+        let mut source = Vec::with_capacity(width * height);
+        for y in min_y..max_y {
+            let row = y as usize * self.width as usize;
+            source.extend_from_slice(&self.pixels[row + min_x as usize..row + max_x as usize]);
+        }
+        let mut horizontal = source.clone();
+        for y in 0..height {
+            for x in 0..width {
+                let start = x.saturating_sub(radius as usize);
+                let end = (x + radius as usize).min(width - 1);
+                let mut r = 0_u32;
+                let mut g = 0_u32;
+                let mut b = 0_u32;
+                for sample in start..=end {
+                    let pixel = source[y * width + sample];
+                    r += (pixel >> 16) & 0xff;
+                    g += (pixel >> 8) & 0xff;
+                    b += pixel & 0xff;
+                }
+                let count = (end - start + 1) as u32;
+                horizontal[y * width + x] =
+                    ((r / count) << 16) | ((g / count) << 8) | (b / count);
+            }
+        }
+        for y in 0..height {
+            for x in 0..width {
+                let start = y.saturating_sub(radius as usize);
+                let end = (y + radius as usize).min(height - 1);
+                let mut r = 0_u32;
+                let mut g = 0_u32;
+                let mut b = 0_u32;
+                for sample in start..=end {
+                    let pixel = horizontal[sample * width + x];
+                    r += (pixel >> 16) & 0xff;
+                    g += (pixel >> 8) & 0xff;
+                    b += pixel & 0xff;
+                }
+                let count = (end - start + 1) as u32;
+                self.pixels[(min_y as usize + y) * self.width as usize + min_x as usize + x] =
+                    ((r / count) << 16) | ((g / count) << 8) | (b / count);
+            }
+        }
     }
 
     fn fill_axis_aligned_rect(&mut self, scissor: Option<Rect>, rect: Rect, color: Color) {
@@ -857,6 +1138,7 @@ impl Canvas {
         radius: Radius,
         color: Color,
     ) {
+        let rect = crate::render::snap_axis_aligned_rect(transform, rect);
         if rect.width <= 0.0 || rect.height <= 0.0 {
             return;
         }
@@ -1014,10 +1296,18 @@ impl Canvas {
         let maximum = device.width.min(device.height) / 2.0;
         let corner = (radius * scale).clamp(0.0, maximum);
         let radii = [corner; 4];
+        // The caster stays where the caller put it; only the shadow it casts
+        // moves by the offset. Cutting with the shifted box would erase the
+        // shadow that should show below the caster.
+        let caster = transform.transform_rect(rect);
+        let caster_maximum = caster.width.min(caster.height) / 2.0;
+        let caster_radii = [(radius * scale).clamp(0.0, caster_maximum); 4];
         let mut mask = vec![0.0_f32; width * height];
+        let mut cast = vec![0.0_f32; width * height];
         for y in 0..height {
             for x in 0..width {
                 let mut covered = 0.0;
+                let mut cast_covered = 0.0;
                 for sample_y in 0..2 {
                     for sample_x in 0..2 {
                         let px = left + x as f32 + (sample_x as f32 + 0.5) / 2.0;
@@ -1025,9 +1315,13 @@ impl Canvas {
                         if inside_rounded_rect(device, radii, px, py) {
                             covered += 0.25;
                         }
+                        if inside_rounded_rect(caster, caster_radii, px, py) {
+                            cast_covered += 0.25;
+                        }
                     }
                 }
                 mask[y * width + x] = covered;
+                cast[y * width + x] = cast_covered;
             }
         }
         // Three box passes approximate the Gaussian the blur radius names.
@@ -1036,6 +1330,10 @@ impl Canvas {
             for _ in 0..3 {
                 box_blur(&mut mask, width, height, pass);
             }
+        }
+        // A shadow shows only outside the shape casting it, as mygo draws.
+        for (shadow, cast) in mask.iter_mut().zip(&cast) {
+            *shadow *= 1.0 - cast.clamp(0.0, 1.0);
         }
         let color = color_to_array(color);
         for y in 0..height {
@@ -1377,21 +1675,235 @@ impl Canvas {
         }
     }
 
-    fn measure_text(&self, text: &str, font_size: f32) -> f32 {
-        let font_size = font_size.max(1.0);
-        match self.font.as_ref() {
-            Some(font) => text
-                .chars()
-                .map(|character| font.glyph_advance(character, font_size))
-                .sum(),
-            None => text.chars().count() as f32 * font_size * 0.6,
-        }
-    }
-
     fn line_height(&self, font_size: f32) -> f32 {
         match self.font.as_ref() {
             Some(font) => font.line_height(font_size),
             None => font_size * 1.25,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_text_engine(
+        &mut self,
+        transform: TransformMatrix,
+        scissor: Option<Rect>,
+        origin: Point,
+        text: &str,
+        font_size: f32,
+        weight: u16,
+        italic: bool,
+        mono: bool,
+        family: Option<&str>,
+        color: Color,
+        max_width: Option<f32>,
+        alignment: TextAlignment,
+    ) {
+        let Some(engine) = self.text_engine.take() else {
+            return;
+        };
+        let style = TextStyle::from_text_command(family, font_size, weight, italic, mono);
+        let Some(paragraph) = engine.shape(ShapeRequest {
+            text,
+            style: &style,
+            spans: &[],
+            width: max_width,
+            base_direction: BaseDirection::Auto,
+            whole_words: false,
+            tab_stop: 0.0,
+        }) else {
+            self.text_engine = Some(engine);
+            return;
+        };
+        let scale = transform.scale_factor().max(0.01);
+        let size_quarters = ((font_size.max(1.0) * scale * 4.0).round() as u32).max(4);
+        let shade = shade_of(color);
+        let subpixel = engine.subpixel();
+        let color_array = color_to_array(color);
+        let inverse = transform.inverse();
+        let to_local = |point: Point| inverse.map_or(point, |inverse| inverse.apply(point));
+        for (line_index, line) in paragraph.lines.iter().enumerate() {
+            let baseline = origin.y + paragraph.baseline(line_index);
+            let alignment_offset = match alignment {
+                TextAlignment::Start => 0.0,
+                TextAlignment::Center => {
+                    (max_width.unwrap_or(paragraph.width) - line.width).max(0.0) / 2.0
+                }
+                TextAlignment::End => {
+                    (max_width.unwrap_or(paragraph.width) - line.width).max(0.0)
+                }
+            };
+            for run in &line.runs {
+                let mut placed = Vec::with_capacity(run.glyphs.len());
+                for glyph in &run.glyphs {
+                    let cluster = glyph
+                        .cluster
+                        .as_ref()
+                        .and_then(|range| text.get(range.clone()))
+                        .unwrap_or("");
+                    if cluster.trim().is_empty() || glyph.glyph_id == 0 {
+                        continue;
+                    }
+                    let pen = Point::new(
+                        origin.x + line.x_offset + alignment_offset + glyph.x,
+                        baseline + glyph.y,
+                    );
+                    let device = transform.apply(pen);
+                    let (origin_x, dx) = engine
+                        .positions(glyph.font, scale, subpixel)
+                        .place(device.x);
+                    let origin_y = engine.baseline(device.y);
+                    let mask = engine.glyph(GlyphRequest {
+                        font: glyph.font,
+                        glyph_id: glyph.glyph_id,
+                        size: size_quarters as f32 / 4.0,
+                        dx,
+                        shade,
+                        subpixel,
+                        text: cluster,
+                    });
+                    if mask.is_empty() {
+                        self.unsupported_glyphs += 1;
+                        continue;
+                    }
+                    placed.push((glyph, mask, origin_x, origin_y));
+                }
+                if placed.is_empty() {
+                    continue;
+                }
+                if engine.joins_glyphs() && !subpixel {
+                    let first_x = placed[0].2;
+                    let first_y = placed[0].3;
+                    let joined = placed
+                        .iter()
+                        .map(|(_, mask, origin_x, origin_y)| JoinedGlyph {
+                            mask,
+                            x: (origin_x - first_x) as i32 + mask.left,
+                            y: (origin_y - first_y) as i32 + mask.top,
+                        })
+                        .collect::<Vec<_>>();
+                    if let Some(mask) = join_alpha_glyphs(&joined) {
+                        if !mask.is_empty() {
+                            let local = to_local(Point::new(
+                                first_x + mask.left as f32,
+                                first_y + mask.top as f32,
+                            ));
+                            self.fill_engine_mask(
+                                transform,
+                                scissor,
+                                &mask,
+                                local.x,
+                                local.y,
+                                1.0 / scale,
+                                color_array,
+                            );
+                        }
+                        continue;
+                    }
+                }
+                for (_, mask, origin_x, origin_y) in placed {
+                    let local = to_local(Point::new(
+                        origin_x + mask.left as f32,
+                        origin_y + mask.top as f32,
+                    ));
+                    self.fill_engine_mask(
+                        transform,
+                        scissor,
+                        &mask,
+                        local.x,
+                        local.y,
+                        1.0 / scale,
+                        color_array,
+                    );
+                }
+            }
+        }
+        self.text_engine = Some(engine);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fill_engine_mask(
+        &mut self,
+        transform: TransformMatrix,
+        scissor: Option<Rect>,
+        mask: &GlyphMask,
+        x: f32,
+        y: f32,
+        pixel: f32,
+        color: [f32; 4],
+    ) {
+        if mask.width == 0 || mask.height == 0 {
+            return;
+        }
+        for row in 0..mask.height {
+            for column in 0..mask.width {
+                let index = (row * mask.width + column) as usize;
+                let mut glyph_color = color;
+                let mut channels = None;
+                match mask.format {
+                    GlyphMaskFormat::Color => {
+                        let source = index * 4;
+                        if source + 3 >= mask.pixels.len() {
+                            continue;
+                        }
+                        let alpha = mask.pixels[source + 3] as f32 / 255.0;
+                        if alpha <= 0.0 {
+                            continue;
+                        }
+                        // The color atlas stores premultiplied RGBA, as the
+                        // GPU path declares. blend() expects straight color
+                        // and multiplies by alpha itself, so undo the
+                        // premultiplication first or translucent edge pixels
+                        // get their alpha applied twice.
+                        let unpremultiply = |value: u8| {
+                            (value as f32 / (255.0 * alpha)).clamp(0.0, 1.0)
+                        };
+                        glyph_color = [
+                            unpremultiply(mask.pixels[source]),
+                            unpremultiply(mask.pixels[source + 1]),
+                            unpremultiply(mask.pixels[source + 2]),
+                            color[3] * alpha,
+                        ];
+                    }
+                    GlyphMaskFormat::Subpixel => {
+                        let source = index * 4;
+                        if source + 3 >= mask.pixels.len() {
+                            continue;
+                        }
+                        let coverages = [
+                            mask.pixels[source] as f32 / 255.0,
+                            mask.pixels[source + 1] as f32 / 255.0,
+                            mask.pixels[source + 2] as f32 / 255.0,
+                        ];
+                        if coverages.iter().all(|coverage| *coverage <= 0.0) {
+                            continue;
+                        }
+                        channels = Some(coverages);
+                    }
+                    GlyphMaskFormat::Alpha => {
+                        let coverage =
+                            mask.pixels.get(index).copied().unwrap_or(0) as f32 / 255.0;
+                        if coverage <= 0.0 {
+                            continue;
+                        }
+                        glyph_color[3] *= coverage;
+                    }
+                }
+                let px = x + column as f32 * pixel;
+                let py = y + row as f32 * pixel;
+                let points = [
+                    Point::new(px, py),
+                    Point::new(px + pixel, py),
+                    Point::new(px + pixel, py + pixel),
+                    Point::new(px, py + pixel),
+                ];
+                self.fill_coverage_quad_channels(
+                    transform,
+                    scissor,
+                    points,
+                    glyph_color,
+                    channels,
+                );
+            }
         }
     }
 
@@ -1632,6 +2144,102 @@ impl Canvas {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn fill_coverage_quad_channels(
+        &mut self,
+        transform: TransformMatrix,
+        scissor: Option<Rect>,
+        points: [Point; 4],
+        color: [f32; 4],
+        channels: Option<[f32; 3]>,
+    ) {
+        if color[3] <= 0.0 {
+            return;
+        }
+        let device = [
+            transform.apply(points[0]),
+            transform.apply(points[1]),
+            transform.apply(points[2]),
+            transform.apply(points[3]),
+        ];
+        let mut min_x = device.iter().map(|point| point.x).fold(f32::INFINITY, f32::min);
+        let mut min_y = device.iter().map(|point| point.y).fold(f32::INFINITY, f32::min);
+        let mut max_x = device
+            .iter()
+            .map(|point| point.x)
+            .fold(f32::NEG_INFINITY, f32::max);
+        let mut max_y = device
+            .iter()
+            .map(|point| point.y)
+            .fold(f32::NEG_INFINITY, f32::max);
+        min_x = min_x.floor().max(0.0);
+        min_y = min_y.floor().max(0.0);
+        max_x = max_x.ceil().min(self.width as f32);
+        max_y = max_y.ceil().min(self.height as f32);
+        if let Some(clip) = scissor {
+            min_x = min_x.max(clip.x.max(0.0).floor());
+            min_y = min_y.max(clip.y.max(0.0).floor());
+            max_x = max_x.min(clip.right().ceil().clamp(0.0, self.width as f32));
+            max_y = max_y.min(clip.bottom().ceil().clamp(0.0, self.height as f32));
+        }
+        if min_x >= max_x || min_y >= max_y {
+            return;
+        }
+        const SAMPLE: u32 = 4;
+        const SAMPLE_COUNT: u32 = SAMPLE * SAMPLE;
+        let mut winding = 0_f32;
+        for index in 0..4 {
+            let a = device[index];
+            let b = device[(index + 1) % 4];
+            winding += a.x * b.y - b.x * a.y;
+        }
+        let positive = winding >= 0.0;
+        for y in min_y as u32..max_y as u32 {
+            for x in min_x as u32..max_x as u32 {
+                let mut covered = 0_u32;
+                for sy in 0..SAMPLE {
+                    for sx in 0..SAMPLE {
+                        let sample = Point::new(
+                            x as f32 + (sx as f32 + 0.5) / SAMPLE as f32,
+                            y as f32 + (sy as f32 + 0.5) / SAMPLE as f32,
+                        );
+                        let mut inside = true;
+                        for index in 0..4 {
+                            let a = device[index];
+                            let b = device[(index + 1) % 4];
+                            let side = (b.x - a.x) * (sample.y - a.y)
+                                - (b.y - a.y) * (sample.x - a.x);
+                            if (side >= -0.0001 && positive)
+                                || (side <= 0.0001 && !positive)
+                            {
+                            } else {
+                                inside = false;
+                                break;
+                            }
+                        }
+                        if inside {
+                            covered += 1;
+                        }
+                    }
+                }
+                if covered == 0 {
+                    continue;
+                }
+                let fraction = covered as f32 / SAMPLE_COUNT as f32;
+                if let Some(channels) = channels {
+                    self.blend_subpixel(x, y, color, [
+                        channels[0] * fraction,
+                        channels[1] * fraction,
+                        channels[2] * fraction,
+                    ]);
+                } else {
+                    let mut pixel = color;
+                    pixel[3] *= fraction;
+                    self.blend(x, y, pixel);
+                }
+            }
+        }
+    }
+
     fn fill_triangle(
         &mut self,
         transform: TransformMatrix,
@@ -1761,6 +2369,7 @@ impl Canvas {
         &mut self,
         transform: TransformMatrix,
         scissor: Option<Rect>,
+        offset: Point,
         contours: &[SvgContour],
         color: Color,
     ) {
@@ -1770,7 +2379,7 @@ impl Canvas {
                 contour
                     .points
                     .iter()
-                    .map(|point| transform.apply(*point))
+                    .map(|point| transform.apply(Point::new(point.x + offset.x, point.y + offset.y)))
                     .collect::<Vec<_>>()
             })
             .collect::<Vec<_>>();
@@ -1845,6 +2454,7 @@ impl Canvas {
         &mut self,
         transform: TransformMatrix,
         scissor: Option<Rect>,
+        offset: Point,
         contours: &[SvgContour],
         stroke_width: f32,
         color: Color,
@@ -1857,14 +2467,70 @@ impl Canvas {
                 continue;
             }
             for pair in contour.points.windows(2) {
-                self.draw_line_local(transform, scissor, pair[0], pair[1], stroke_width, color);
+                self.draw_line_local(
+                    transform,
+                    scissor,
+                    Point::new(pair[0].x + offset.x, pair[0].y + offset.y),
+                    Point::new(pair[1].x + offset.x, pair[1].y + offset.y),
+                    stroke_width,
+                    color,
+                );
             }
             if contour.closed {
                 let first = contour.points[0];
                 let last = *contour.points.last().expect("contour has points");
-                self.draw_line_local(transform, scissor, last, first, stroke_width, color);
+                self.draw_line_local(
+                    transform,
+                    scissor,
+                    Point::new(last.x + offset.x, last.y + offset.y),
+                    Point::new(first.x + offset.x, first.y + offset.y),
+                    stroke_width,
+                    color,
+                );
             }
         }
+    }
+
+    fn blend_subpixel(&mut self, x: u32, y: u32, color: [f32; 4], coverage: [f32; 3]) {
+        if color[3] <= 0.0 || coverage.iter().all(|channel| *channel <= 0.0) {
+            return;
+        }
+        let index = y as usize * self.width as usize + x as usize;
+        let destination = self.pixels[index];
+        let destination_alpha = f32::from(self.alpha[index]) / 255.0;
+        let destination_r = ((destination >> 16) & 0xff) as f32;
+        let destination_g = ((destination >> 8) & 0xff) as f32;
+        let destination_b = (destination & 0xff) as f32;
+        let source = [
+            color[0].clamp(0.0, 1.0) * 255.0,
+            color[1].clamp(0.0, 1.0) * 255.0,
+            color[2].clamp(0.0, 1.0) * 255.0,
+        ];
+        let coverages = [
+            (coverage[0] * color[3]).clamp(0.0, 1.0),
+            (coverage[1] * color[3]).clamp(0.0, 1.0),
+            (coverage[2] * color[3]).clamp(0.0, 1.0),
+        ];
+        let alpha = (coverages[0] + coverages[1] + coverages[2]) / 3.0;
+        let out_alpha = alpha + destination_alpha * (1.0 - alpha);
+        if out_alpha <= 0.0 {
+            self.alpha[index] = 0;
+            return;
+        }
+        let destination = [
+            destination_r * destination_alpha,
+            destination_g * destination_alpha,
+            destination_b * destination_alpha,
+        ];
+        let mut out = [0_u32; 3];
+        for channel in 0..3 {
+            let value = (source[channel] * coverages[channel]
+                + destination[channel] * (1.0 - coverages[channel]))
+                / out_alpha;
+            out[channel] = value.clamp(0.0, 255.0).round() as u32;
+        }
+        self.pixels[index] = (out[0] << 16) | (out[1] << 8) | out[2];
+        self.alpha[index] = (out_alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
     }
 
     fn blend(&mut self, x: u32, y: u32, color: [f32; 4]) {
@@ -1874,21 +2540,118 @@ impl Canvas {
         }
         let index = y as usize * self.width as usize + x as usize;
         let destination = self.pixels[index];
+        let destination_alpha = f32::from(self.alpha[index]) / 255.0;
         let destination_r = ((destination >> 16) & 0xff) as f32;
         let destination_g = ((destination >> 8) & 0xff) as f32;
         let destination_b = (destination & 0xff) as f32;
         let source_r = color[0].clamp(0.0, 1.0) * 255.0;
         let source_g = color[1].clamp(0.0, 1.0) * 255.0;
         let source_b = color[2].clamp(0.0, 1.0) * 255.0;
-        let red = (source_r * alpha + destination_r * (1.0 - alpha)).round() as u32;
-        let green = (source_g * alpha + destination_g * (1.0 - alpha)).round() as u32;
-        let blue = (source_b * alpha + destination_b * (1.0 - alpha)).round() as u32;
+        let out_alpha = alpha + destination_alpha * (1.0 - alpha);
+        if out_alpha <= 0.0 {
+            self.alpha[index] = 0;
+            return;
+        }
+        let red = ((source_r * alpha
+            + destination_r * destination_alpha * (1.0 - alpha))
+            / out_alpha)
+            .round() as u32;
+        let green = ((source_g * alpha
+            + destination_g * destination_alpha * (1.0 - alpha))
+            / out_alpha)
+            .round() as u32;
+        let blue = ((source_b * alpha
+            + destination_b * destination_alpha * (1.0 - alpha))
+            / out_alpha)
+            .round() as u32;
         self.pixels[index] = (red.min(255) << 16) | (green.min(255) << 8) | blue.min(255);
+        self.alpha[index] = (out_alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+    }
+
+    fn hole_rounded_rect(
+        &mut self,
+        transform: TransformMatrix,
+        scissor: Option<Rect>,
+        rect: Rect,
+        radius: Radius,
+    ) {
+        if rect.width <= 0.0 || rect.height <= 0.0 {
+            return;
+        }
+        let maximum = rect.width.min(rect.height) / 2.0;
+        let radii = [
+            radius.top_left.clamp(0.0, maximum),
+            radius.top_right.clamp(0.0, maximum),
+            radius.bottom_right.clamp(0.0, maximum),
+            radius.bottom_left.clamp(0.0, maximum),
+        ];
+        let Some(inverse) = transform.inverse() else {
+            return;
+        };
+        let corners = [
+            transform.apply(Point::new(rect.x, rect.y)),
+            transform.apply(Point::new(rect.right(), rect.y)),
+            transform.apply(Point::new(rect.right(), rect.bottom())),
+            transform.apply(Point::new(rect.x, rect.bottom())),
+        ];
+        let mut min_x = corners.iter().map(|p| p.x).fold(f32::INFINITY, f32::min).floor().max(0.0) as u32;
+        let mut min_y = corners.iter().map(|p| p.y).fold(f32::INFINITY, f32::min).floor().max(0.0) as u32;
+        let mut max_x = corners.iter().map(|p| p.x).fold(f32::NEG_INFINITY, f32::max).ceil().clamp(0.0, self.width as f32) as u32;
+        let mut max_y = corners.iter().map(|p| p.y).fold(f32::NEG_INFINITY, f32::max).ceil().clamp(0.0, self.height as f32) as u32;
+        if let Some(clip) = scissor {
+            min_x = min_x.max(clip.x.max(0.0).floor() as u32);
+            min_y = min_y.max(clip.y.max(0.0).floor() as u32);
+            max_x = max_x.min(clip.right().ceil().clamp(0.0, self.width as f32) as u32);
+            max_y = max_y.min(clip.bottom().ceil().clamp(0.0, self.height as f32) as u32);
+        }
+        for y in min_y..max_y {
+            for x in min_x..max_x {
+                let mut covered = 0_u32;
+                for sy in 0..2 {
+                    for sx in 0..2 {
+                        let device = Point::new(
+                            x as f32 + (sx as f32 + 0.5) / 2.0,
+                            y as f32 + (sy as f32 + 0.5) / 2.0,
+                        );
+                        let local = inverse.apply(device);
+                        if inside_rounded_rect(rect, radii, local.x, local.y) {
+                            covered += 1;
+                        }
+                    }
+                }
+                if covered == 0 {
+                    continue;
+                }
+                let index = y as usize * self.width as usize + x as usize;
+                let coverage = covered as f32 / 4.0;
+                let value = (f32::from(self.alpha[index]) * (1.0 - coverage)).round();
+                self.alpha[index] = value.clamp(0.0, 255.0) as u8;
+            }
+        }
     }
 }
 
 /// The four corners of a line quad in whatever space its endpoints are in,
 /// or `None` when the line has no width or length.
+fn shade_of(color: Color) -> super::text::engine::Shade {
+    use super::text::engine::Shade;
+    let linear = |value: u8| {
+        let value = f32::from(value) / 255.0;
+        if value <= 0.04045 {
+            value / 12.92
+        } else {
+            ((value + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let luminance = 0.2126 * linear(color.r) + 0.7152 * linear(color.g) + 0.0722 * linear(color.b);
+    match (luminance * 4.0 + 0.5) as u8 {
+        0 => Shade::Flat,
+        1 => Shade::Quarter,
+        2 => Shade::Half,
+        _ => Shade::ThreeQuarters,
+    }
+}
+
 fn line_quad(start: Point, end: Point, width: f32) -> Option<[Point; 4]> {
     if width <= 0.0 {
         return None;
@@ -2086,6 +2849,18 @@ fn clear_pixels(pixels: &mut [u32], width: u32, rect: Rect, background: Color) {
     }
 }
 
+fn clear_alpha(alpha: &mut [u8], width: u32, rect: Rect, value: u8) {
+    let min_x = rect.x.max(0.0).floor() as u32;
+    let min_y = rect.y.max(0.0).floor() as u32;
+    let max_x = rect.right().ceil().clamp(0.0, width as f32) as u32;
+    let height = alpha.len() as u32 / width.max(1);
+    let max_y = rect.bottom().ceil().clamp(0.0, height as f32) as u32;
+    for y in min_y..max_y {
+        let row = y as usize * width as usize;
+        alpha[row + min_x as usize..row + max_x as usize].fill(value);
+    }
+}
+
 fn prefilter_display(display: &DisplayList, damage: Rect) -> DisplayList {
     let mut commands = Vec::new();
     let mut transform = TransformMatrix::IDENTITY;
@@ -2180,6 +2955,44 @@ mod tests {
         assert_eq!(pixel(&frame, 15, 15), 0x00ff0000);
         assert_eq!(pixel(&frame, 5, 5), 0x00000000);
         assert_eq!(frame.command_counts.rect, 1);
+    }
+
+    #[test]
+    fn one_pixel_rounded_border_is_crisp_on_all_sides() {
+        let display = DisplayList::from_commands(vec![
+            DrawCommand::RoundedRect {
+                x: 10.0,
+                y: 10.5,
+                width: 40.0,
+                height: 21.0,
+                radius: Radius::all(6.0),
+                color: Color::rgb(217, 217, 222),
+            },
+            DrawCommand::RoundedRect {
+                x: 11.0,
+                y: 11.5,
+                width: 38.0,
+                height: 19.0,
+                radius: Radius::all(5.0),
+                color: Color::rgb(244, 244, 245),
+            },
+        ]);
+        let frame =
+            CpuRasterizer::rasterize(&display, RenderSize::new(64, 40), Color::WHITE).unwrap();
+        assert_eq!(pixel(&frame, 30, 11), 0x00d9d9de);
+        assert_eq!(pixel(&frame, 30, 10), 0x00ffffff);
+        assert_eq!(pixel(&frame, 30, 31), 0x00d9d9de);
+        assert_eq!(pixel(&frame, 10, 20), 0x00d9d9de);
+        assert_eq!(pixel(&frame, 49, 20), 0x00d9d9de);
+        assert_eq!(pixel(&frame, 30, 20), 0x00f4f4f5);
+        for x in 16..44 {
+            assert_eq!(pixel(&frame, x, 11), 0x00d9d9de);
+            assert_eq!(pixel(&frame, x, 31), 0x00d9d9de);
+        }
+        for y in 17..26 {
+            assert_eq!(pixel(&frame, 10, y), 0x00d9d9de);
+            assert_eq!(pixel(&frame, 49, y), 0x00d9d9de);
+        }
     }
 
     #[test]
@@ -2523,6 +3336,24 @@ mod tests {
     }
 
     #[test]
+    fn svg_path_is_placed_at_its_command_origin() {
+        let display = DisplayList::from_commands(vec![DrawCommand::SvgPath {
+            x: 20.0,
+            y: 10.0,
+            width: 8.0,
+            height: 8.0,
+            path: "M0 0L8 0L8 8L0 8Z".to_string(),
+            fill: Some(Color::rgb(255, 0, 0)),
+            stroke: None,
+            stroke_width: 0.0,
+        }]);
+        let frame =
+            CpuRasterizer::rasterize(&display, RenderSize::new(40, 40), Color::BLACK).unwrap();
+        assert_eq!(pixel(&frame, 24, 14), 0x00ff0000);
+        assert_eq!(pixel(&frame, 4, 4), 0x00000000);
+    }
+
+    #[test]
     fn shadow_draws_around_the_box_but_not_far_away() {
         let display = DisplayList::from_commands(vec![DrawCommand::Shadow {
             x: 20.0,
@@ -2538,8 +3369,48 @@ mod tests {
         let frame =
             CpuRasterizer::rasterize(&display, RenderSize::new(100, 100), Color::WHITE).unwrap();
         assert_ne!(pixel(&frame, 16, 40), 0x00ffffff, "blur reaches outside");
-        assert_ne!(pixel(&frame, 40, 40), 0x00ffffff, "the casting box is shaded too");
+        assert_eq!(
+            pixel(&frame, 40, 40),
+            0x00ffffff,
+            "the casting box itself stays clear"
+        );
         assert_eq!(pixel(&frame, 90, 90), 0x00ffffff, "far pixels stay clear");
+    }
+
+    #[test]
+    fn hole_erases_coverage_without_changing_straight_color() {
+        let display = DisplayList::from_commands(vec![
+            DrawCommand::Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 32.0,
+                height: 32.0,
+                color: Color::rgb(255, 0, 0),
+            },
+            DrawCommand::Hole {
+                x: 8.0,
+                y: 8.0,
+                width: 16.0,
+                height: 16.0,
+                radius: Radius::all(4.0),
+            },
+            DrawCommand::Rect {
+                x: 12.0,
+                y: 12.0,
+                width: 8.0,
+                height: 8.0,
+                color: Color::rgba(0, 0, 255, 128),
+            },
+        ]);
+        let frame =
+            CpuRasterizer::rasterize(&display, RenderSize::new(32, 32), Color::BLACK).unwrap();
+        let index = 16 * 32 + 16;
+        // The hole scales premultiplied coverage to zero; a later half-blue
+        // fill therefore replaces it instead of blending with the old red.
+        assert_eq!(frame.alpha[index], 128);
+        assert_eq!(frame.pixels[index], 0x000000ff);
+        assert_eq!(frame.alpha[2 * 32 + 2], 255);
+        assert_eq!(frame.pixels[2 * 32 + 2], 0x00ff0000);
     }
 
     #[test]
@@ -2842,5 +3713,79 @@ mod tests {
         assert_eq!(filtered.commands.iter().filter(|command| matches!(command, DrawCommand::Rect { .. })).count(), 1);
         assert!(filtered.commands.iter().any(|command| matches!(command, DrawCommand::ScissorPush { .. })));
         assert!(filtered.commands.iter().any(|command| matches!(command, DrawCommand::ScissorPop)));
+    }
+
+    #[test]
+    fn engine_mask_pixel_blends_its_coverage_once() {
+        let mut canvas = Canvas::new(RenderSize::new(8, 8), Color::WHITE, None, None);
+        let mask = GlyphMask {
+            left: 0,
+            top: 0,
+            width: 1,
+            height: 1,
+            format: GlyphMaskFormat::Alpha,
+            pixels: vec![128],
+        };
+        canvas.fill_engine_mask(
+            TransformMatrix::IDENTITY,
+            None,
+            &mask,
+            2.0,
+            2.0,
+            1.0,
+            [0.0, 0.0, 0.0, 1.0],
+        );
+        // One mask byte is one source pixel. Drawing its quad as two
+        // triangles blended the same coverage twice and produced 0x00c0c0c0.
+        assert_eq!(canvas.pixels[2 * 8 + 2], 0x007f7f7f);
+    }
+
+    #[test]
+    fn subpixel_engine_mask_blends_each_channel() {
+        let mut canvas = Canvas::new(RenderSize::new(8, 8), Color::WHITE, None, None);
+        let mask = GlyphMask {
+            left: 0,
+            top: 0,
+            width: 1,
+            height: 1,
+            format: GlyphMaskFormat::Subpixel,
+            pixels: vec![255, 128, 0, 128],
+        };
+        canvas.fill_engine_mask(
+            TransformMatrix::IDENTITY,
+            None,
+            &mask,
+            2.0,
+            2.0,
+            1.0,
+            [0.0, 0.0, 0.0, 1.0],
+        );
+        assert_eq!(canvas.pixels[2 * 8 + 2], 0x00007fff);
+    }
+
+    #[test]
+    fn color_engine_mask_unpremultiplies_before_blending() {
+        let mut canvas = Canvas::new(RenderSize::new(8, 8), Color::BLACK, None, None);
+        // Premultiplied half-transparent orange. Straight is (128, 64, 0)
+        // with alpha 128; over opaque black that contributes (64, 32, 0).
+        let mask = GlyphMask {
+            left: 0,
+            top: 0,
+            width: 1,
+            height: 1,
+            format: GlyphMaskFormat::Color,
+            pixels: vec![64, 32, 0, 128],
+        };
+        canvas.fill_engine_mask(
+            TransformMatrix::IDENTITY,
+            None,
+            &mask,
+            2.0,
+            2.0,
+            1.0,
+            [1.0, 1.0, 1.0, 1.0],
+        );
+        assert_eq!(canvas.pixels[2 * 8 + 2], 0x00402000);
+        assert_eq!(canvas.alpha[2 * 8 + 2], 255);
     }
 }

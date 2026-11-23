@@ -1,4 +1,4 @@
-Drawing is a per-frame `DisplayList` of commands. A container can accept raw commands with `.draw(...)`; the CPU rasterizer consumes them for native presentation and the optional wgpu renderer supports a subset.
+Drawing is a per-frame `DisplayList` of commands. A container can accept raw commands with `.draw(...)`; the CPU rasterizer and the shared GPU scene renderer (GL/EGL, Metal, WebGL2) consume them, while the Windows wgpu compatibility path supports a subset and counts unsupported commands.
 
 ```rust
 use myrust_core::ui::{Color, DrawCommand};
@@ -31,7 +31,7 @@ No path clipping exists. `ScissorPush { rect }` clips to an axis-aligned rectang
 
 ## Parts of bitmaps
 
-`image(c, id, data)` accepts caller-owned RGBA8 `ImageData` and emits one shared `DrawCommand::Image`. The command carries a normalized `ImageSourceRect`, Fit placement, corner radius and grayscale; `ImageState.width`/`height` describe the box. The CPU and optional GPU presenters both sample the decoded pixels, so no per-output-pixel rectangle stream is generated.
+`image(c, id, data)` accepts caller-owned RGBA8 `ImageData` and emits one shared `DrawCommand::Image`. The command carries a normalized `ImageSourceRect`, Fit placement, corner radius and grayscale; `ImageState.width`/`height` describe the box. The CPU and GPU presenters both sample the decoded pixels, so no per-output-pixel rectangle stream is generated.
 
 There is no atlas index, nine-slice or lazy provider API. With the optional `image-decode` feature, PNG/JPEG/WebP bytes can be decoded into shared `ImagePixels`; otherwise callers decode them.
 
@@ -49,7 +49,7 @@ Pointer hit testing inverse-transforms the pointer for recorded `Context::transf
 
 ## Shaping text
 
-Text is shaped with OpenType kerning and ligatures, reordered by the Unicode bidi algorithm, wrapped by UAX #14 and mapped through an ordered sans/mono/fallback font stack. The resulting `TextLayout` drives CPU rasterization, the GPU glyph atlas and damage bounds. `FontRegistry` still loads individual TTF/OpenType faces and `CpuRasterizer::rasterize_with_font` remains available for explicit-face tests; missing glyphs are counted.
+Text is shaped by the platform engine (Pango, CoreText, browser Canvas or the portable rustybuzz fallback) with OpenType kerning and ligatures, reordered by the Unicode bidi algorithm, wrapped by UAX #14 and mapped through an ordered sans/mono/fallback font stack. The resulting `TextLayout` drives CPU rasterization, the GPU glyph atlas, caret/selection geometry and damage bounds. `FontRegistry` still loads individual TTF/OpenType faces for the portable backend and `CpuRasterizer::rasterize_with_font` remains available for explicit-face tests; missing glyphs are counted.
 
 A text command still carries one font size/weight; callers cannot choose per-run OpenType features, variable-font axes or named families.
 

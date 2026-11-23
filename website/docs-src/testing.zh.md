@@ -51,7 +51,7 @@ harness.compare_or_update("ready-page", &image, GoldenTolerance::EXACT)?;
 
 仓库内 golden 覆盖完整控件页、文本、阴影与 partial damage 重绘。普通测试直接比较；设置 `UPDATE_GOLDEN=1` 才会显式重写期望 PNG。失败时会在同目录写出以 `.actual.png` 结尾的实际图。`GoldenTolerance` 控制单通道最大差值和允许超出该差值的像素比例；CPU 精确 golden 使用零容差。
 
-编译 `gpu` feature 且有适配器时，`capture_gpu` 通过离屏 wgpu 渲染同一 display list 并读回像素；无适配器时 GPU 测试跳过。CPU 与 GPU 对文字和路径边缘的抗锯齿不同，GPU 对比使用 `GoldenTolerance::ANTIALIASED`。
+编译 `gpu` feature 时，`capture_gpu` 通过平台离屏 GPU 渲染器（Linux GL、macOS Metal、Windows wgpu）渲染同一 display list 并读回像素；无适配器时 GPU 测试跳过。CPU 与 GPU 对文字和路径边缘的抗锯齿不同，GPU 对比使用 `GoldenTolerance::ANTIALIASED`。macOS 的 golden 按平台命名，因为 CoreText 的 glyph mask 与 Linux 字体栈不同；无文字场景仍逐像素一致。
 
 ## 基准 fixtures
 

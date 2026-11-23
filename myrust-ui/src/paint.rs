@@ -540,6 +540,36 @@ pub enum DrawCommand {
         #[serde(default)]
         grayscale: bool,
     },
+    /// An opaque cut-out: the rounded shape removes destination coverage.
+    Hole {
+        /// Local x coordinate.
+        x: f32,
+        /// Local y coordinate.
+        y: f32,
+        /// Width.
+        width: f32,
+        /// Height.
+        height: f32,
+        /// Corner radii.
+        #[serde(default)]
+        radius: Radius,
+    },
+    /// A blurred copy of the frame drawn so far, clipped to a rounded box.
+    BackdropBlur {
+        /// Local x coordinate.
+        x: f32,
+        /// Local y coordinate.
+        y: f32,
+        /// Width.
+        width: f32,
+        /// Height.
+        height: f32,
+        /// Corner radii.
+        #[serde(default)]
+        radius: Radius,
+        /// Blur radius in logical pixels.
+        blur: f32,
+    },
     /// Begins clipping subsequent commands to a rectangle.
     ScissorPush {
         /// Clip rectangle in the current coordinate space.
@@ -661,6 +691,20 @@ impl DisplayList {
                     width,
                     height,
                     ..
+                }
+                | DrawCommand::Hole {
+                    x,
+                    y,
+                    width,
+                    height,
+                    ..
+                }
+                | DrawCommand::BackdropBlur {
+                    x,
+                    y,
+                    width,
+                    height,
+                    ..
                 } => include_rect(
                     &mut bounds,
                     current.transform_rect(Rect::new(*x, *y, *width, *height)),
@@ -769,6 +813,8 @@ impl DisplayList {
                 | DrawCommand::Text { x, y, .. }
                 | DrawCommand::SvgPath { x, y, .. }
                 | DrawCommand::Shadow { x, y, .. }
+                | DrawCommand::Hole { x, y, .. }
+                | DrawCommand::BackdropBlur { x, y, .. }
                 | DrawCommand::LinearGradient { x, y, .. }
                 | DrawCommand::Image { x, y, .. } => {
                     *x += offset.x;

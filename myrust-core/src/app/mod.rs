@@ -7,9 +7,18 @@
 pub mod deep_link;
 /// Public event-driven filesystem watcher.
 pub mod file_watcher;
-#[cfg(feature = "gpu")]
+#[cfg(all(feature = "gpu", target_os = "windows"))]
 mod gpu_present;
+#[cfg(all(feature = "gpu", target_os = "linux"))]
+#[path = "gpu_present_gl.rs"]
+mod gpu_present;
+#[cfg(all(feature = "gpu", target_os = "macos"))]
+#[path = "gpu_present_metal.rs"]
+mod gpu_present;
+#[cfg(all(feature = "gpu", any(target_os = "linux", target_os = "macos")))]
+mod presenter_frame;
 mod native_webview;
+mod pacing;
 /// Recently opened documents and jump-list interfaces.
 pub mod recent_documents;
 /// Window geometry persistence.
@@ -66,6 +75,7 @@ use crate::{
     webview::{FileDropEvent, IpcMessageHandler, PageHandle, WebViewConfig, WebViewHandle},
 };
 use crate::ui::render::diff;
+use crate::ui::text::engine::TextEngine;
 use native_webview::{
     desired_web_views, plan_web_views, web_view_config, DesiredWebView, ExistingWebView,
     PhysicalRect, WebViewAction,
@@ -626,6 +636,7 @@ impl App {
                         tracing::warn!(?window_id, "fit-content target window is closed");
                     }
                 }
+                #[cfg(target_os = "linux")]
                 Event::UserEvent(UserEvent::NativeUiRepaint(window_id)) => {
                     if let Some(window) = windows.get_mut(window_id) {
                         if window.native_ui.is_some() {
@@ -885,6 +896,10 @@ struct NativeUiWindow {
     cpu_frame: Option<CpuFrame>,
     last_cpu_background: Option<Color>,
     last_cpu_font_stack: Option<u64>,
+    /// Pango/portable engine used by the CPU rasterizer, separate from the
+    /// Context's editing engine because both mutate per-frame scratch.
+    cpu_text_engine: Option<Box<dyn TextEngine>>,
+    last_cpu_engine_generation: Option<u64>,
     /// Caret of the focused text field, for the window's input method.
     text_input: Option<TextInputState>,
     /// Whether the window has keyboard focus, as the accessibility tree
@@ -997,6 +1012,8 @@ impl NativeUiWindow {
             cpu_frame: None,
             last_cpu_background: None,
             last_cpu_font_stack: None,
+            cpu_text_engine: crate::ui::text::platform_text_engine_option(),
+            last_cpu_engine_generation: None,
             text_input: None,
             window_focused: false,
             a11y,
@@ -1081,6 +1098,8 @@ impl NativeUiWindow {
         }
         let background = self.ui.theme().background;
         let unchanged = self.last_display.as_ref() == Some(&display)
+            && self.last_cpu_engine_generation
+                == self.cpu_text_engine.as_ref().map(|engine| engine.generation())
             && self
                 .cpu_frame
                 .as_ref()
@@ -1092,31 +1111,64 @@ impl NativeUiWindow {
         if !unchanged {
             let font_stack = default_font_stack();
             let font_stack_id = font_stack.as_ref().map(|stack| stack.id());
+            let engine_generation = self.cpu_text_engine.as_ref().map(|engine| engine.generation());
             let cpu_frame = if self.last_cpu_background == Some(background)
                 && self.last_cpu_font_stack == font_stack_id
+                && self.last_cpu_engine_generation == engine_generation
             {
                 if let (Some(previous), Some(previous_display)) =
                     (self.cpu_frame.as_ref(), self.last_display.as_ref())
                 {
                     let damage = diff(previous_display, &display, self.physical_size);
-                    CpuRasterizer::rasterize_damaged(
-                        previous,
+                    match self.cpu_text_engine.as_mut() {
+                        Some(engine) => CpuRasterizer::rasterize_damaged_with_engine(
+                            previous,
+                            &display,
+                            self.physical_size,
+                            background,
+                            &damage,
+                            engine.as_mut(),
+                        ),
+                        None => CpuRasterizer::rasterize_damaged(
+                            previous,
+                            &display,
+                            self.physical_size,
+                            background,
+                            &damage,
+                        ),
+                    }
+                } else {
+                    match self.cpu_text_engine.as_mut() {
+                        Some(engine) => CpuRasterizer::rasterize_with_engine(
+                            &display,
+                            self.physical_size,
+                            background,
+                            engine.as_mut(),
+                        ),
+                        None => CpuRasterizer::rasterize(
+                            &display,
+                            self.physical_size,
+                            background,
+                        ),
+                    }
+                }
+            } else {
+                match self.cpu_text_engine.as_mut() {
+                    Some(engine) => CpuRasterizer::rasterize_with_engine(
                         &display,
                         self.physical_size,
                         background,
-                        &damage,
-                    )
-                } else {
-                    CpuRasterizer::rasterize(&display, self.physical_size, background)
+                        engine.as_mut(),
+                    ),
+                    None => CpuRasterizer::rasterize(&display, self.physical_size, background),
                 }
-            } else {
-                CpuRasterizer::rasterize(&display, self.physical_size, background)
             }
             .map_err(|error| error.to_string())?;
             self.cpu_frame = Some(cpu_frame);
             self.last_display = Some(display.clone());
             self.last_cpu_background = Some(background);
             self.last_cpu_font_stack = font_stack_id;
+            self.last_cpu_engine_generation = engine_generation;
             self.rasterized_frames += 1;
             match self.renderer.render(&display) {
                 Ok(stats) => {
@@ -1443,6 +1495,11 @@ impl NativeUiWindow {
 
     fn backend(&self) -> RendererBackend {
         if self.uses_gpu() {
+            #[cfg(target_os = "linux")]
+            return RendererBackend::Gl;
+            #[cfg(target_os = "macos")]
+            return RendererBackend::Metal;
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             RendererBackend::Wgpu
         } else {
             self.renderer.backend()
@@ -1622,6 +1679,12 @@ impl WindowManager {
             .map(|state| state.fullscreen)
             .unwrap_or(config.fullscreen);
         let transparent = config.transparent;
+        #[cfg(all(target_os = "linux", feature = "gpu"))]
+        let use_x11_visual = !transparent
+            && matches!(&content, Some(WindowContent::NativeUi(_)))
+            && gpu_present::window_surface_requested();
+        #[cfg(not(all(target_os = "linux", feature = "gpu")))]
+        let use_x11_visual = false;
         // AccessKit's macOS and Windows adapters must be installed before the
         // native view is visible or focused for the first time.
         let defer_native_a11y_visibility =
@@ -1635,7 +1698,9 @@ impl WindowManager {
             .with_inner_size(LogicalSize::new(width, height))
             .with_decorations(config.decorations)
             .with_resizable(config.resizable)
-            .with_visible(config.visible && !defer_native_a11y_visibility)
+            .with_visible(
+                config.visible && !defer_native_a11y_visibility && !use_x11_visual,
+            )
             .with_transparent(config.transparent)
             .with_always_on_top(config.always_on_top);
 
@@ -1668,6 +1733,18 @@ impl WindowManager {
                 .build(target)
                 .with_context(|| format!("failed to create window `{}`", config.title))?,
         );
+        #[cfg(target_os = "linux")]
+        if use_x11_visual {
+            if let Err(error) = apply_x11_default_visual(&window) {
+                tracing::warn!(%error, "failed to use the X11 default visual for native GL");
+            }
+            if config.visible && !defer_native_a11y_visibility {
+                // Tao queues `set_visible` on its GTK request channel, but the
+                // EGL presenter needs a realized GdkWindow immediately.
+                use tao::platform::unix::WindowExtUnix;
+                gtk::prelude::WidgetExt::show(window.gtk_window());
+            }
+        }
         apply_platform_window_options(&window, &config)?;
         let tao_id = window.id();
         let menu = self.app_menu.clone();
@@ -1847,6 +1924,17 @@ impl WindowManager {
     }
 
     fn next_animation_wake(&self) -> Option<Instant> {
+        if pacing::uncapped()
+            && self.windows.values().any(|window| {
+                window.window.is_visible()
+                    && window
+                        .native_ui
+                        .as_ref()
+                        .is_some_and(|native| native.next_animation_frame.is_some())
+            })
+        {
+            return Some(Instant::now());
+        }
         self.windows
             .values()
             .filter(|window| window.window.is_visible())
@@ -1860,6 +1948,7 @@ impl WindowManager {
     }
 
     fn request_due_animation_frames(&mut self, now: Instant) {
+        let uncapped = pacing::uncapped();
         for window in self.windows.values() {
             if !window.window.is_visible() {
                 continue;
@@ -1868,8 +1957,7 @@ impl WindowManager {
                 .native_ui
                 .as_ref()
                 .and_then(|native| native.next_animation_frame)
-                .map(|deadline| deadline <= now)
-                .unwrap_or(false);
+                .is_some_and(|deadline| uncapped || deadline <= now);
             if due {
                 window.window.request_redraw();
             }
@@ -2183,8 +2271,20 @@ fn create_gpu_presenter(
         return (None, Some("GPU presentation disabled by NO_GPU".to_owned()));
     }
     match gpu_present::GpuPresenter::new(window, size) {
-        Ok(presenter) => (Some(presenter), None),
+        Ok(presenter) => {
+            #[cfg(target_os = "linux")]
+            tracing::info!(
+                window_surface = presenter.uses_window_surface(),
+                "native GL presenter ready"
+            );
+            #[cfg(not(target_os = "linux"))]
+            tracing::info!("native GPU presenter ready");
+            (Some(presenter), None)
+        }
         Err(error) => {
+            if std::env::var_os("MYRUST_GL_DEBUG").is_some() {
+                eprintln!("native GL presenter failed: {error}");
+            }
             tracing::warn!(%error, "native GPU presentation unavailable");
             (None, Some(format!("GPU presentation unavailable: {error}")))
         }
@@ -2332,6 +2432,44 @@ fn apply_platform_window_options(window: &Window, config: &WindowConfig) -> Resu
     Ok(())
 }
 
+/// Uses X's default visual for opaque native UI windows on Linux.
+///
+/// GDK may choose a visual that Mesa EGL does not expose (for example the
+/// 32-bpp 24-bit visual `0x3b7` on Xvfb), which makes `eglCreateWindowSurface`
+/// fail. The X default visual is what EGL's X11 platform advertises.
+#[cfg(target_os = "linux")]
+fn apply_x11_default_visual(window: &Window) -> Result<()> {
+    use gtk::{
+        glib::Cast,
+        prelude::WidgetExt,
+    };
+    use tao::platform::unix::WindowExtUnix;
+    use x11rb::connection::Connection as _;
+
+    let gtk_window = window.gtk_window();
+    if gtk_window.is_realized() {
+        bail!("GTK window was realized before its X11 visual could be set");
+    }
+    let screen = WidgetExt::screen(gtk_window).context("GTK window has no screen")?;
+    let x11_screen = screen
+        .downcast::<gdkx11::X11Screen>()
+        .map_err(|_| anyhow!("GTK screen is not an X11 screen"))?;
+    let (connection, _) = x11rb::connect(None).context("connect to the X11 display")?;
+    let screen_number = usize::try_from(x11_screen.screen_number())
+        .context("X11 screen number is negative")?;
+    let visual_id = connection
+        .setup()
+        .roots
+        .get(screen_number)
+        .context("X11 display has no matching screen")?
+        .root_visual;
+    let visual = x11_screen
+        .lookup_visual(u64::from(visual_id))
+        .with_context(|| format!("GDK does not know X11 visual {visual_id:#x}"))?;
+    gtk_window.set_visual(Some(visual.upcast_ref()));
+    Ok(())
+}
+
 fn apply_input_region(window: &Window, rects: &[Rect]) -> Result<()> {
     if rects.iter().any(|rect| rect.width <= 0 || rect.height <= 0) {
         bail!("input-region rectangles must have positive width and height");
@@ -2419,6 +2557,7 @@ enum UserEvent {
         height: f64,
     },
     ReloadAll,
+    #[cfg(target_os = "linux")]
     NativeUiRepaint(WindowId),
     A11yAction {
         window_id: WindowId,

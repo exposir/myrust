@@ -81,7 +81,7 @@ Embedded regions install the same IPC bridge: page requests reach `IpcRouter` an
 
 ## Limits
 
-No WebView snapshot in a wgpu texture, no native overlay over a WebView, no shared focus/key routing, no DisplayList transform/rotation for a WebView, and no runtime restacking between existing region views. Multiple regions are created in `z_order`; the platform stack does not change when that order changes.
+No WebView snapshot in a GPU texture, no native overlay over a WebView, no shared focus/key routing, no DisplayList transform/rotation for a WebView, and no runtime restacking between existing region views. Multiple regions are created in `z_order`; the platform stack does not change when that order changes.
 
 Creation failure or an unsupported target is explicit through `App::native_ui_last_error`; the window keeps rendering native UI content instead of pretending the page exists. WASM/browser builds record region geometry but create no native view.
 

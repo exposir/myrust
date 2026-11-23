@@ -1,4 +1,4 @@
-绘制是逐帧 `DisplayList` 命令。container 可通过 `.draw(...)` 接收原始命令；CPU rasterizer 用于 native 呈现，可选 wgpu renderer 支持其中一部分。
+绘制是逐帧 `DisplayList` 命令。container 可通过 `.draw(...)` 接收原始命令；CPU rasterizer 与共享 GPU 场景渲染器（GL/EGL、Metal、WebGL2）消费这些命令，Windows 的 wgpu 兼容路径支持其中一部分，并把画不了的命令计入 unsupported。
 
 ```rust
 use myrust_core::ui::{Color, DrawCommand};
@@ -31,7 +31,7 @@ container(c).size(80.0, 80.0).draw([
 
 ## Parts of bitmaps
 
-`image(c, id, data)` 接受调用方 RGBA8 `ImageData`，并发出单条共享 `DrawCommand::Image`。命令携带归一化 `ImageSourceRect`、Fit 放置、圆角与灰度；`ImageState.width`/`height` 描述目标盒。CPU 与可选 GPU presenter 都直接采样解码像素，不再生成逐输出像素 Rect 流。
+`image(c, id, data)` 接受调用方 RGBA8 `ImageData`，并发出单条共享 `DrawCommand::Image`。命令携带归一化 `ImageSourceRect`、Fit 放置、圆角与灰度；`ImageState.width`/`height` 描述目标盒。CPU 与 GPU presenter 都直接采样解码像素，不再生成逐输出像素 Rect 流。
 
 没有 atlas index、nine-slice 或 lazy provider API。启用可选 `image-decode` feature 时，PNG/JPEG/WebP 字节可解码为共享 `ImagePixels`；否则由调用方解码。
 
@@ -49,7 +49,7 @@ container(c).size(80.0, 80.0).draw([
 
 ## Shaping text
 
-文字由 OpenType kerning/ligature shaping、Unicode bidi 重排、UAX #14 换行以及有序 sans/mono/回退字体栈完成布局。生成的 `TextLayout` 驱动 CPU 光栅、GPU glyph atlas 与 damage bounds。`FontRegistry` 仍负责加载单个 TTF/OpenType，`CpuRasterizer::rasterize_with_font` 仍供显式字体测试使用；缺字会计数。
+文字由平台文字引擎（Pango、CoreText、浏览器 Canvas 或 portable rustybuzz 回退）完成 OpenType kerning/ligature shaping、Unicode bidi 重排、UAX #14 换行与有序 sans/mono/回退字体栈布局。生成的 `TextLayout` 驱动 CPU 光栅、GPU glyph atlas、光标/选区几何与 damage bounds。`FontRegistry` 仍为 portable 后端加载单个 TTF/OpenType，`CpuRasterizer::rasterize_with_font` 仍供显式字体测试使用；缺字会计数。
 
 text command 仍只有一个字号/字重；调用方不能选择逐 run 的 OpenType feature、variable-font axis 或命名字体。
 

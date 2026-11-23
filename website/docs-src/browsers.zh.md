@@ -4,7 +4,7 @@ Browsers 是架构边界，不是受支持的 MyRust 目标。文档站有用于
 
 ## What works
 
-UI crate 的布局、控件与 `DisplayList` 可编译到 wasm。文档宿主提供 `env.myrust_now_ms`，调用 `demo_render`，读取序列化后的 display list，并转发 pointer/key/wheel/text 事件。页面用 WebGL 2 重放这份列表：每条命令一个 instanced quad，由 signed-distance shader 画圆角覆盖；text、SVG 与 shadow 的覆盖先用 2D canvas 光栅化，再作为纹理上传。没有 WebGL 2 的浏览器退回 Canvas 2D renderer。没有 wasm-bindgen。
+UI crate 的布局、控件与 `DisplayList` 可编译到 wasm。wasm 模块用 wasm-bindgen 构建；`demo.js` 只做宿主桥：canvas 尺寸、pointer/key/wheel/text 事件、隐藏 textarea 的 IME 与剪贴板、拖放文件、DPR/resize、`requestAnimationFrame`，以及 WebGL context lost/restore。所有绘制指令都在 Rust 里执行。有 WebGL 2 时共享 GL renderer 直接绑定 canvas（每条命令一个 instanced quad，实例布局与原生 GL/Metal 相同），并保留持久 front texture 做 damage。没有 WebGL 2 或指定 `?renderer=cpu` 时由 Rust 的 `CpuRasterizer` 光栅化，宿主只调用 `putImageData`。
 
 这证明 immediate-mode UI core 可经自定义宿主在浏览器运行；不提供 MyRust 窗口、router/native app 生命周期、WebView IPC、文件系统、菜单/tray、无障碍桥或 OS 集成。
 
@@ -12,16 +12,16 @@ wasm 宿主通过 hidden textarea 提供 IME composition；native 窗口没有�
 
 ## What does not
 
-没有 `myrust-core` 内置的浏览器 renderer、canvas 集成、浏览器 event loop、JS interop 包或 WebAssembly app target；文档 demo 页自己的 WebGL 2 presenter 不属于 `myrust-core`。可选 wgpu backend 没有接到浏览器 surface。
+浏览器 renderer 位于 `myrust-ui`（`gpu/gl/web.rs`），wasm glue 位于 `demo-wasm`，都不属于 `myrust-core`；`myrust-core` 仍没有 canvas 集成、浏览器 event loop 或 WebAssembly app target。Windows 的 wgpu 兼容后端没有接到浏览器 surface。
 
 今天没有 MyRust app 能作为网页发布。文档 demo 是专用 raw ABI + CPU raster 上传，不是把 native runtime 编译到 Web。
 
 ## Size
 
-当前 docs demo wasm 约 1.31–1.37 MB（随最后构建变化），包含内嵌 DejaVu Sans 与 UI core。这是文档产物，不是最小应用 bundle；没有发布 tree-shaking、压缩策略或启动基准。
+当前 docs demo 约 3.9 MB wasm 加约 58 KB wasm-bindgen glue（传输压缩前）；构建同时输出 gzip 与 brotli 体积。这是文档产物，不是最小应用 bundle；没有发布 tree-shaking、压缩策略或启动基准。
 
 ## Under the hood
 
-wasm 模块导出 `demo_render`、`demo_command_ptr`、`demo_command_len`、`demo_pointer`、`demo_wheel`、`demo_key`、`demo_text` 与 debug probe。只导入宿主时钟与文本测量，页面用 WebGL 2 重放返回的 display list（`?renderer=canvas` 强制退回 Canvas 2D）。
+wasm 模块导出 wasm-bindgen 界面（`demo_web_init`、`demo_web_resize`、输入转发与 debug probe），以及 trace hook 用的 raw export view。文本测量与整形都在 Rust 内由 wasm CanvasEngine 完成（OffscreenCanvas `measureText`，逐簇 `fillText` 进 glyph atlas）；宿主不测量文本。`?renderer=cpu` 强制走 Rust CPU 路径。
 
 浏览器内容请使用系统引擎驱动的 WebView 窗口。真正 browser-first 应用应使用 JS/WebGL 技术栈；MyRust native UI 不是该技术栈。

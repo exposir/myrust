@@ -14,3 +14,13 @@ myrust-ui = { path = "../myrust-ui" }
 example-2048 = { path = "../examples/game-2048" }
 example-snake = { path = "../examples/snake" }
 example-tetris = { path = "../examples/tetris" }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+myrust-ui = { path = "../myrust-ui", features = ["gpu"] }
+wasm-bindgen = "0.2.130"
+web-sys = { version = "0.3.107", features = [
+    "CanvasRenderingContext2d",
+    "HtmlCanvasElement",
+    "ImageData",
+    "Window",
+] }

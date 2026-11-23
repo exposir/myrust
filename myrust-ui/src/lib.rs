@@ -1,7 +1,7 @@
 //! Native UI layout, widgets, painting, text, icons, and renderer backends.
 //!
 //! The default build remains pure CPU. The optional `gpu` feature adds a
-//! wgpu offscreen renderer for supported geometry; [`SoftwareRenderer`]
+//! GPU scene renderers for supported geometry; [`SoftwareRenderer`]
 //! remains available as a non-rasterizing fallback for every build.
 //! [`NativeUi`] implements the immediate-mode `View(callback)` paradigm:
 //! widgets are constructed directly on [`Context`] each frame, query input
@@ -101,6 +101,9 @@ pub mod paint;
 pub mod performance;
 /// CPU bitmap presentation for native windows without a GPU.
 pub mod present;
+#[cfg(feature = "gpu")]
+/// Backend-neutral GPU scene construction and OpenGL execution.
+pub mod gpu;
 /// Dual-knob range slider.
 pub mod range_slider;
 /// Star rating control.
@@ -282,8 +285,18 @@ pub use render::{
     create_renderer, diff, CommandCounts, Damage, RenderError, RenderSize, RenderStats, Renderer,
     RendererBackend, RendererKind, SoftwareRenderer,
 };
+#[cfg(all(feature = "gpu", target_os = "windows"))]
+pub use render::GpuScene;
+#[cfg(all(feature = "gpu", target_os = "linux", not(target_arch = "wasm32")))]
+pub use gpu::gl::egl::{NativeGl, NativeWindow};
+#[cfg(all(feature = "gpu", target_os = "macos"))]
+pub use gpu::metal::MetalRenderer;
 #[cfg(feature = "gpu")]
-pub use render::{GpuInfo, GpuScene, WgpuRenderer};
+pub use gpu::gl::GlRenderer;
+#[cfg(all(feature = "gpu", target_arch = "wasm32"))]
+pub use gpu::gl::web::WebGlSurface;
+#[cfg(all(feature = "gpu", target_os = "windows"))]
+pub use render::{GpuInfo, WgpuRenderer};
 pub use rich_text::{rich_text, rich_text_spans, RichTextResponse, RichTextSpan};
 pub use router::{
     back_forward_buttons, router, BackForwardState, Page, RouterResponse, RouterState,

@@ -83,10 +83,17 @@ const demos = [
     // An input method commits text through the hidden textarea; the field
     // sees it as ordinary text ("你好" is six bytes).
     { ime: "你好", e: { probe: 11 } },
+    // A pointer drag selects through the same shaped advances the renderer
+    // draws. The wasm reports bytes, so a non-empty range proves hit testing
+    // and selection geometry are live, not a host measureText copy.
+    { drag: { text: "Rust 你好", dx1: 0, dx2: 30 }, e: { selection: true } },
     { c: { text: "Notes, on as many lines as you like" } },
     { type: "ab" }, { key: "Enter" }, { type: "cd", e: { probe: 2, text: "Enter in the name submits it. Notes: 5 characters" } }] },
   { slug: "text-input-primitives", h: 200, steps: [
-    { c: { xy: [250, 80] } },
+    // The monospace area is 120px tall: its fourth (blank) line starts near
+    // y=85. Click below the "}" line so the caret lands on the trailing
+    // newline, where typing appends a new line.
+    { c: { xy: [250, 100] } },
     { type: "abc", e: { text: "4 lines, 48 characters, version 0" } }] },
   { slug: "number-input", h: 160, steps: [
     { c: { text: "+", nth: "first" }, e: { text: "3 copies at 50% opacity" } },
@@ -227,8 +234,14 @@ const demos = [
       e: { probe: 2, text: "2.5 KB" } }] },
   { slug: "2048", h: 640, steps: [
     { c: { text: "2048" } },
-    { key: "ArrowRight", e: { probeRange: [1, 5] } },
-    { key: "ArrowDown", e: { probeRange: [1, 5] } },
+    // The opening board is random: with both tiles already flush to an edge
+    // a move in that direction is a valid no-op. Press all four directions
+    // and require that at least one input was accepted (the probe counts
+    // accepted moves). This tests key routing without assuming the deal.
+    { key: "ArrowRight" },
+    { key: "ArrowDown" },
+    { key: "ArrowLeft" },
+    { key: "ArrowUp", e: { probeRange: [1, 5] } },
     { c: { text: "New Game" }, e: { probe: 0 } }] },
   // The snake probe is 1 once a turn is accepted and the score after a meal.
   { slug: "snake", h: 640, steps: [
@@ -314,7 +327,7 @@ for (const demo of demos) {
       }, step.drop);
       await sleep(400);
     }
-    const target = step.c || step.right || step.hover;
+    const target = step.c || step.right || step.hover || step.drag;
     let point = null;
     if (target) point = await page.evaluate(findPoint, target);
     if (target && !point) {
@@ -324,6 +337,17 @@ for (const demo of demos) {
     if (point && step.hover) {
       await page.mouse.move(point.x, point.y);
       await sleep(600);
+    } else if (point && step.drag) {
+      await page.mouse.move(point.x + step.drag.dx1, point.y);
+      await page.mouse.down();
+      // Let the pointer-down frame establish the anchor before moving, as a
+      // human drag does; the demo renders on animation frames, and a
+      // press/move/release squeezed into one frame is a tap, not a drag.
+      await sleep(140);
+      await page.mouse.move(point.x + step.drag.dx2, point.y, { steps: 6 });
+      await sleep(140);
+      await page.mouse.up();
+      await sleep(250);
     } else if (point && step.right) {
       await page.evaluate(({ x, y }) => {
         const canvas = document.getElementById("canvas");
@@ -361,6 +385,7 @@ for (const demo of demos) {
     const after = await page.evaluate(() => ({
       probe: window.__demoProbe(),
       texts: window.__demoCommands().filter(c => c.t === "Text").map(c => c.str),
+      selection: window.__demoTextSelection(),
     }));
     let ok = true, note = "";
     if (want.probe !== undefined) { ok = ok && after.probe === want.probe; note += " probe=" + after.probe + " want " + want.probe; }
@@ -370,6 +395,14 @@ for (const demo of demos) {
       const seen = after.texts.includes(want.text);
       ok = ok && seen;
       note += " text=" + (seen ? "ok" : "missing");
+    }
+    if (want.selection) {
+      const sel = after.selection;
+      const selected = sel && sel.start >= 0 && sel.end > sel.start && sel.caret > point.x;
+      ok = ok && selected;
+      note += " selection=" + (selected
+        ? sel.start + ".." + sel.end + " caret=" + sel.caret.toFixed(1)
+        : "missing " + JSON.stringify(sel));
     }
     if (ok) passed++; else failed++;
     console.log((ok ? "P " : "F ") + demo.slug + " " + JSON.stringify(target || {}) +

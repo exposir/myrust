@@ -1,0 +1,314 @@
+// Metal translation of gpu/gl/scene.glsl. Instance data is the same fourteen
+// vec4 fields in the same order; every field and the rounding/AA math below
+// mirrors that shader so both backends consume one Builder output.
+#include <metal_stdlib>
+using namespace metal;
+
+struct InstanceData {
+    float4 rect;
+    float4 radii;
+    float4 inner;
+    float4 color;
+    float4 color2;
+    float4 border;
+    float4 grad;
+    float4 uv;
+    float4 clip;
+    float4 clip_radii;
+    float4 params;
+    float4 transform0;
+    float4 transform1;
+    float4 transform2;
+};
+
+struct Varyings {
+    float4 position [[position]];
+    float2 local;
+    float4 rect;
+    float4 radii;
+    float4 inner;
+    float4 color;
+    float4 color2;
+    float4 border;
+    float4 grad;
+    float4 uv;
+    float4 clip;
+    float4 clip_radii;
+    float4 params;
+    float2 point;
+    float2 line_a;
+    float2 line_b;
+    float line_half;
+};
+
+float3 frame_h(constant InstanceData &a, float2 p) {
+    return float3(
+        dot(a.transform0.xyz, float3(p, 1.0)),
+        dot(a.transform1.xyz, float3(p, 1.0)),
+        dot(a.transform2.xy, p) + 1.0 - 2.0 * a.transform2.z);
+}
+
+float2 frame_point(constant InstanceData &a, float2 p) {
+    float3 h = frame_h(a, p);
+    return h.xy / max(h.z, 0.000001);
+}
+
+vertex Varyings scene_vertex(uint vid [[vertex_id]],
+                             uint iid [[instance_id]],
+                             constant InstanceData *instances [[buffer(0)]],
+                             constant float2 &size [[buffer(1)]]) {
+    constant InstanceData &a = instances[iid];
+    float2 corner = float2(float(vid & 1u), float(vid >> 1u));
+    float kind = a.params.x;
+    float local_scale = max(max(length(a.transform0.xy), length(a.transform1.xy)), 0.0001);
+
+    Varyings v;
+    float2 local;
+    float2 device_point;
+    if (kind > 6.5 && kind < 7.5) {
+        float2 pa = frame_point(a, a.grad.xy);
+        float2 pb = frame_point(a, a.grad.zw);
+        float2 direction = normalize(pb - pa);
+        float2 normal = float2(-direction.y, direction.x);
+        float2 delta = normal * (a.params.y * local_scale + 1.0);
+        device_point = (corner.y < 0.5)
+            ? (corner.x < 0.5 ? pa + delta : pb + delta)
+            : (corner.x < 0.5 ? pa - delta : pb - delta);
+        local = corner;
+        v.line_a = pa;
+        v.line_b = pb;
+        v.line_half = a.params.y * local_scale;
+    } else {
+        float grow = (kind < 0.5 || (kind > 5.5 && kind < 6.5)) ? 1.0 : 0.0;
+        float4 quad = float4(a.rect.xy - grow, a.rect.zw + 2.0 * grow);
+        local = quad.xy + quad.zw * corner;
+        device_point = frame_point(a, local);
+        v.line_a = float2(0.0);
+        v.line_b = float2(0.0);
+        v.line_half = 0.0;
+    }
+    v.position = float4(device_point.x / size.x * 2.0 - 1.0,
+                        1.0 - device_point.y / size.y * 2.0,
+                        0.0, 1.0);
+    v.local = local;
+    v.rect = a.rect;
+    v.radii = a.radii;
+    v.inner = a.inner;
+    v.color = a.color;
+    v.color2 = a.color2;
+    v.border = a.border;
+    v.grad = a.grad;
+    v.uv = a.uv;
+    v.clip = a.clip;
+    v.clip_radii = a.clip_radii;
+    v.params = a.params;
+    v.point = device_point;
+    return v;
+}
+
+float sd_round_box(float2 p, float4 rect, float4 radii) {
+    float2 half_size = rect.zw * 0.5;
+    float2 q = p - (rect.xy + half_size);
+    float radius = radii.x;
+    if (q.x > 0.0) radius = radii.y;
+    if (q.y > 0.0) radius = q.x > 0.0 ? radii.z : radii.w;
+    float r = clamp(radius, 0.0, min(half_size.x, half_size.y));
+    float2 d = abs(q) - (half_size - float2(r));
+    return length(max(d, float2(0.0))) + min(max(d.x, d.y), 0.0) - r;
+}
+
+float corner_radius(float2 p, float4 rect, float4 radii) {
+    float2 q = p - (rect.xy + rect.zw * 0.5);
+    if (q.x > 0.0) return q.y > 0.0 ? radii.z : radii.y;
+    return q.y > 0.0 ? radii.w : radii.x;
+}
+
+float rect_coverage(float2 p, float4 rect, float4 radii) {
+    if (corner_radius(p, rect, radii) > 0.0) {
+        float aa = max(length(dfdx(p)), length(dfdy(p)));
+        aa = max(aa, 0.0001);
+        return clamp(0.5 - sd_round_box(p, rect, radii) / aa, 0.0, 1.0);
+    }
+    float2 covered = clamp(min(rect.xy + rect.zw, p + 0.5)
+                         - max(rect.xy, p - 0.5), 0.0, 1.0);
+    return covered.x * covered.y;
+}
+
+float sd_segment(float2 p, float2 a, float2 b) {
+    float2 pa = p - a;
+    float2 ba = b - a;
+    float h = clamp(dot(pa, ba) / max(dot(ba, ba), 0.000001), 0.0, 1.0);
+    return length(pa - ba * h);
+}
+
+float2 local_uv(Varyings in) {
+    float2 normalized = (in.local - in.rect.xy) / max(in.rect.zw, float2(0.0001));
+    return mix(in.uv.xy, in.uv.zw, clamp(normalized, float2(0.0), float2(1.0)));
+}
+
+struct DownParams {
+    int2 origin;
+    int2 limit;
+    int2 shift;
+    int down;
+    int mode;
+};
+
+struct BlurParams {
+    int2 limit;
+    int2 dir;
+    int radius;
+    float sigma;
+};
+
+vertex float4 pass_vertex(uint vid [[vertex_id]]) {
+    float2 corner = float2(float(vid & 1u), float(vid >> 1u));
+    return float4(corner * 2.0 - 1.0, 0.0, 1.0);
+}
+
+fragment float4 down_fragment(float4 position [[position]],
+                              texture2d<float> source [[texture(0)]],
+                              constant DownParams &params [[buffer(0)]]) {
+    int2 o = params.origin + int2(position.xy) * params.down;
+    float4 c = float4(0.0);
+    for (int y = 0; y < params.down; y++) {
+        for (int x = 0; x < params.down; x++) {
+            int2 at = o + int2(x, y);
+            if ((params.mode & 1) != 0 && (at.x > params.limit.x || at.y > params.limit.y)) {
+                continue;
+            }
+            at = min(at, params.limit);
+            int row = (params.mode & 2) != 0 ? at.y - params.shift.y : params.shift.y - at.y;
+            c += source.read(uint2(at.x - params.shift.x, row));
+        }
+    }
+    return c * (1.0 / float(params.down * params.down));
+}
+
+fragment float4 blur_fragment(float4 position [[position]],
+                              texture2d<float> source [[texture(0)]],
+                              constant BlurParams &params [[buffer(0)]]) {
+    int2 at = int2(position.xy);
+    float4 c = float4(0.0);
+    float sum = 0.0;
+    for (int o = -params.radius; o <= params.radius; o++) {
+        float x = float(o);
+        float weight = params.sigma > 0.0 ? exp(-(x * x) / (2.0 * params.sigma * params.sigma)) : 1.0;
+        int2 q = at + params.dir * o;
+        sum += weight;
+        c += source.read(uint2(clamp(q, int2(0), params.limit))) * weight;
+    }
+    return c / sum;
+}
+
+float4 scene_color(Varyings in,
+                   texture2d<float> atlas,
+                   texture2d<float> lut,
+                   texture2d<float> image,
+                   texture2d<float> color_atlas,
+                   texture2d<float> backdrop,
+                   constant float &lut_rows) {
+    constexpr sampler nearest_sampler(coord::normalized, address::clamp_to_edge, filter::nearest);
+    constexpr sampler linear_sampler(coord::normalized, address::clamp_to_edge, filter::linear);
+    int kind = int(in.params.x + 0.5);
+    if (kind == 0 || kind > 7) {
+        float4 paint = in.color;
+        if (kind == 0 && in.params.z > 1.5) {
+            float2 direction = in.grad.zw - in.grad.xy;
+            float length_squared = max(dot(direction, direction), 0.000001);
+            float t = clamp(dot(in.local - in.grad.xy, direction) / length_squared, 0.0, 1.0);
+            float row = in.color2.x;
+            paint = lut.sample(linear_sampler, float2(t, (row + 0.5) / max(lut_rows, 1.0)));
+        }
+        float coverage = rect_coverage(in.local, in.rect, in.radii);
+        return float4(paint.rgb * paint.a, paint.a) * coverage;
+    }
+    if (kind == 2) {
+        float mask = atlas.sample(nearest_sampler, local_uv(in)).r;
+        float alpha = in.color.a * mask;
+        return float4(in.color.rgb * alpha, alpha);
+    }
+    if (kind == 3) {
+        float4 sampled = color_atlas.sample(nearest_sampler, local_uv(in));
+        return sampled * in.color.a;
+    }
+    if (kind == 4) {
+        float4 sampled = image.sample(linear_sampler, local_uv(in));
+        float3 rgb = sampled.rgb;
+        float alpha = sampled.a;
+        if (in.params.y > 0.5) rgb = float3(dot(rgb, float3(0.2126, 0.7152, 0.0722)));
+        if (in.params.y > 1.5) {
+            rgb = float3(sampled.r);
+            alpha = 1.0;
+        }
+        return float4(rgb, alpha) * rect_coverage(in.local, in.rect, in.radii);
+    }
+    if (kind == 5) {
+        float4 sampled = color_atlas.sample(nearest_sampler, local_uv(in));
+        float3 w = sampled.rgb * in.color.a;
+        float wa = (w.r + w.g + w.b) / 3.0;
+        return float4(in.color.rgb * wa, wa);
+    }
+    if (kind == 6) {
+        float down = max(in.params.z, 1.0);
+        float2 u = (in.point - in.uv.xy) / down - 0.5;
+        float2 f = floor(u);
+        float2 w = u - f;
+        int2 limit = int2(backdrop.get_width() - 1, backdrop.get_height() - 1);
+        float4 top = backdrop.read(uint2(clamp(int2(f), int2(0), limit))) * (1.0 - w.x)
+                   + backdrop.read(uint2(clamp(int2(f + float2(1.0, 0.0)), int2(0), limit))) * w.x;
+        float4 bottom = backdrop.read(uint2(clamp(int2(f + float2(0.0, 1.0)), int2(0), limit))) * (1.0 - w.x)
+                      + backdrop.read(uint2(clamp(int2(f + float2(1.0, 1.0)), int2(0), limit))) * w.x;
+        float4 sampled = top * (1.0 - w.y) + bottom * w.y;
+        float coverage = rect_coverage(in.local, in.rect, in.radii);
+        return sampled * coverage;
+    }
+    if (kind == 7) {
+        float distance = sd_segment(in.point, in.line_a, in.line_b) - in.line_half;
+        float aa = max(fwidth(distance), 0.0001);
+        float coverage = clamp(0.5 - distance / aa, 0.0, 1.0);
+        float alpha = in.color.a * coverage;
+        return float4(in.color.rgb * alpha, alpha);
+    }
+    float coverage = rect_coverage(in.local, in.rect, in.radii);
+    float alpha = in.color.a * coverage;
+    return float4(in.color.rgb * alpha, alpha);
+}
+
+fragment float4 scene_fragment(Varyings in [[stage_in]],
+                               texture2d<float> atlas [[texture(0)]],
+                               texture2d<float> lut [[texture(1)]],
+                               texture2d<float> image [[texture(2)]],
+                               texture2d<float> color_atlas [[texture(3)]],
+                               texture2d<float> backdrop [[texture(4)]],
+                               constant float &lut_rows [[buffer(0)]]) {
+    return scene_color(in, atlas, lut, image, color_atlas, backdrop, lut_rows);
+}
+
+struct DualOut {
+    float4 color0 [[color(0), index(0)]];
+    float4 color1 [[color(0), index(1)]];
+};
+
+fragment DualOut scene_fragment_dual(Varyings in [[stage_in]],
+                                     texture2d<float> atlas [[texture(0)]],
+                                     texture2d<float> lut [[texture(1)]],
+                                     texture2d<float> image [[texture(2)]],
+                                     texture2d<float> color_atlas [[texture(3)]],
+                                     texture2d<float> backdrop [[texture(4)]],
+                                     constant float &lut_rows [[buffer(0)]]) {
+    constexpr sampler nearest_sampler(coord::normalized, address::clamp_to_edge, filter::nearest);
+    DualOut out;
+    if (int(in.params.x + 0.5) == 5) {
+        float4 sampled = color_atlas.sample(nearest_sampler, local_uv(in));
+        float3 w = sampled.rgb * in.color.a;
+        float wa = (w.r + w.g + w.b) / 3.0;
+        out.color0 = float4(in.color.rgb * w, wa);
+        out.color1 = float4(w, wa);
+    } else {
+        float4 color = scene_color(in, atlas, lut, image, color_atlas, backdrop, lut_rows);
+        out.color0 = color;
+        out.color1 = color.aaaa;
+    }
+    return out;
+}

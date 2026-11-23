@@ -98,8 +98,10 @@ mod tests {
         let frame = context.produce().unwrap();
         assert_eq!(small.size, 48.0);
         assert_eq!(large.size, 96.0);
-        // A zero size asks for MyGo's own `FontSize * 2.25` default.
-        assert_eq!(zero.size, 31.5);
+        // A zero size asks for MyGo's own `FontSize * 2.25` default; derive
+        // it from the theme so macOS's 13pt body stays correct.
+        let expected = crate::theme::Theme::light().font_sizes.body * 2.25;
+        assert_eq!(zero.size, expected);
         let small_node = frame
             .access_nodes
             .iter()

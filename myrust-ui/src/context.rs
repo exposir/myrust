@@ -96,6 +96,10 @@ use super::text::{
     host_text_ascent, host_text_descent, host_text_width, host_text_width_family,
     host_text_width_weighted, host_text_x_height, ApproximateMeasurer,
 };
+use super::text::engine::{
+    BaseDirection, PortableEngine, ShapeRequest, ShapedLine, ShapedParagraph, TextEngine,
+    TextStyle,
+};
 #[cfg(not(target_arch = "wasm32"))]
 use super::text::layout_text_shaped;
 use super::text_input::{ClipboardProvider, CompositionState, MemoryClipboard, TextInputState};
@@ -470,6 +474,10 @@ pub struct Context {
     /// Device pixels per logical pixel, as the host draws them, where the
     /// painter snaps a picture's box (`ui/paint.go` snap).
     pixel_scale: f32,
+    /// Text engine used for editing geometry. Renderers receive the same kind
+    /// of engine, so carets, selections and hit testing shape the same glyphs
+    /// they draw.
+    text_engine: Option<Box<dyn TextEngine>>,
 }
 
 impl Context {
@@ -524,7 +532,15 @@ impl Context {
             form_label_width: None,
             disabled_theme_backup: None,
             pixel_scale: 1.0,
+            text_engine: Some(Box::new(PortableEngine::new())),
         }
+    }
+
+    /// Installs the text engine whose shaped advances place carets and
+    /// selections. The host passes the renderer's engine implementation so
+    /// editing geometry and drawing use one shaper.
+    pub fn set_text_engine(&mut self, engine: Box<dyn TextEngine>) {
+        self.text_engine = Some(engine);
     }
 
     /// Sets how many device pixels the host draws per logical pixel, as
@@ -1677,7 +1693,9 @@ impl Context {
     ) -> TextFieldState {
         let theme = self.theme.clone();
         let font_size = theme.font_sizes.body;
-        let measured = measured_text_height(font_size);
+        let measured = self
+            .engine_line_height(font_size, false)
+            .unwrap_or_else(|| measured_text_height(font_size));
         // MyGo's text input: Space(1.5) of vertical and Space(2.5) of
         // horizontal padding around one line, on a Surface box edged in
         // Border (`ui/textinput.go` textInput).
@@ -1712,7 +1730,7 @@ impl Context {
         if focused {
             let text_origin_x = horizontal + inset;
             let text_origin_y = vertical + inset;
-            if let Some(point) = self.input.pressed.and_then(|point| self.local_pointer_for(id, point))
+            if let Some(point) = self.input.pressed.and_then(|point| self.local_text_pointer_for(id, point))
             {
                 let offset = self.text_offset_at(
                     value,
@@ -1741,7 +1759,7 @@ impl Context {
                 }
                 runtime.dragging = true;
             } else if self.input.pointer_down && runtime.dragging {
-                if let Some(point) = self.local_pointer_in_previous(id) {
+                if let Some(point) = self.local_text_pointer_in_previous(id) {
                     let offset = self.text_offset_at(
                         value,
                         point.x - text_origin_x + runtime.scroll_x,
@@ -1819,8 +1837,14 @@ impl Context {
         } else {
             composed[..composed_cursor].to_string()
         };
-        let caret_content_x =
-            measure_text_width_styled(&display_cursor_prefix, font_size, false);
+        let caret_content_x = self.text_caret_x(
+            &display,
+            display_cursor_prefix.len(),
+            font_size,
+            false,
+            0,
+            display.len(),
+        );
         if caret_content_x < runtime.scroll_x {
             runtime.scroll_x = caret_content_x;
         } else if caret_content_x > runtime.scroll_x + text_width {
@@ -1878,16 +1902,31 @@ impl Context {
                 } else {
                     value[start..end].to_string()
                 };
-                let selection_x = horizontal + inset
-                    + measure_text_width_styled(&selection_prefix, font_size, false)
+                let selection_start = selection_prefix.len();
+                let selection_end = selection_start + selection_text.len();
+                let selection_x1 = self.text_caret_x(
+                    &display,
+                    selection_start,
+                    font_size,
+                    false,
+                    0,
+                    display.len(),
+                );
+                let selection_x2 = self.text_caret_x(
+                    &display,
+                    selection_end,
+                    font_size,
+                    false,
+                    0,
+                    display.len(),
+                );
+                let selection_x = horizontal + inset + selection_x1.min(selection_x2)
                     - runtime.scroll_x;
-                let selection_width =
-                    measure_text_width_styled(&selection_text, font_size, false);
                 commands.push(DrawCommand::Rect {
                     x: selection_x,
                     y: vertical - 1.0,
-                    width: selection_width.max(1.0),
-                    height: measured_text_height(font_size) + 2.0,
+                    width: (selection_x1 - selection_x2).abs().max(1.0),
+                    height: measured + 2.0,
                     // MyGo's Selection: the accent at a quarter alpha.
                     color: Color::rgba(theme.accent.r, theme.accent.g, theme.accent.b, 64),
                 });
@@ -1911,22 +1950,38 @@ impl Context {
                         .map(|composition| composition.text.clone())
                         .unwrap_or_default()
                 };
-                let x = horizontal + inset
-                    + measure_text_width_styled(&prefix, font_size, false)
-                    - runtime.scroll_x;
-                let width = measure_text_width_styled(&text, font_size, false).max(1.0);
+                let prefix_end = prefix.len();
+                let text_end = prefix_end + text.len();
+                let x1 = self.text_caret_x(
+                    &display,
+                    prefix_end,
+                    font_size,
+                    false,
+                    0,
+                    display.len(),
+                );
+                let x2 = self.text_caret_x(
+                    &display,
+                    text_end,
+                    font_size,
+                    false,
+                    0,
+                    display.len(),
+                );
+                let x = horizontal + inset + x1.min(x2) - runtime.scroll_x;
+                let width = (x1 - x2).abs().max(1.0);
                 commands.push(DrawCommand::Rect {
                     x,
                     y: vertical - 1.0,
                     width,
-                    height: measured_text_height(font_size) + 2.0,
+                    height: measured + 2.0,
                     color: Color::rgba(theme.accent.r, theme.accent.g, theme.accent.b, 64),
                 });
                 commands.push(DrawCommand::Line {
                     x1: x,
-                    y1: vertical + measured_text_height(font_size),
+                    y1: vertical + measured,
                     x2: x + width,
-                    y2: vertical + measured_text_height(font_size),
+                    y2: vertical + measured,
                     width: 1.0,
                     color: theme.accent,
                 });
@@ -1978,7 +2033,7 @@ impl Context {
             Some(display.as_str()),
             focused,
         );
-        let text_ascent = host_text_ascent(font_size, false, false, false)
+        let text_ascent = self.engine_ascent(font_size, false)
             .or_else(|| default_font().map(|font| font.ascent(font_size)))
             .unwrap_or(font_size * 0.93);
         if let Some(node) = self.nodes.get_mut(&node_id) {
@@ -2079,7 +2134,9 @@ impl Context {
         let font_size = theme.font_sizes.body;
         // MyGo lays each line as tall as its font's ascent and descent; the
         // monospace family is a pixel shorter than the sans one.
-        let line_height = measured_text_height_styled(font_size, mono);
+        let line_height = self
+            .engine_line_height(font_size, mono)
+            .unwrap_or_else(|| measured_text_height_styled(font_size, mono));
         let visible = visible_lines.max(1);
         let vertical = 6.0;
         let horizontal = 10.0;
@@ -2111,7 +2168,7 @@ impl Context {
         if focused {
             let text_origin_x = horizontal + 1.0;
             let text_origin_y = vertical + 1.0;
-            if let Some(point) = self.input.pressed.and_then(|point| self.local_pointer_for(id, point))
+            if let Some(point) = self.input.pressed.and_then(|point| self.local_text_pointer_for(id, point))
             {
                 let offset = self.text_offset_at(
                     value,
@@ -2140,7 +2197,7 @@ impl Context {
                 }
                 runtime.dragging = true;
             } else if self.input.pointer_down && runtime.dragging {
-                if let Some(point) = self.local_pointer_in_previous(id) {
+                if let Some(point) = self.local_text_pointer_in_previous(id) {
                     let offset = self.text_offset_at(
                         value,
                         point.x - text_origin_x + runtime.scroll_x,
@@ -2198,7 +2255,7 @@ impl Context {
         } else {
             (value.clone(), runtime.cursor, None)
         };
-        let spans = visual_line_spans(&render_value, font_size, mono, Some(text_width));
+        let spans = self.visual_line_spans(&render_value, font_size, mono, Some(text_width));
         let current_line = line_index(&spans, render_cursor);
         let start_line = if spans.len() > visible {
             (current_line + 1).saturating_sub(visible)
@@ -10917,6 +10974,20 @@ impl Context {
         self.local_pointer_for(id, point)
     }
 
+    fn local_text_pointer_for(&self, id: &str, point: Point) -> Option<Point> {
+        let region = self.previous_regions.get(id)?;
+        let absolute = self.local_pointer_for(id, point)?;
+        Some(Point::new(
+            absolute.x - region.bounds.x,
+            absolute.y - region.bounds.y,
+        ))
+    }
+
+    fn local_text_pointer_in_previous(&self, id: &str) -> Option<Point> {
+        let point = self.input.pointer?;
+        self.local_text_pointer_for(id, point)
+    }
+
     fn take_text_runtime(&mut self, id: &str, value: &str, now: Instant) -> TextEditRuntime {
         let mut runtime = match self.widget_states.remove(id) {
             Some(WidgetState::TextField(runtime)) => runtime,
@@ -10935,10 +11006,125 @@ impl Context {
             .insert(id.to_string(), WidgetState::TextField(runtime));
     }
 
+    fn text_style_for(font_size: f32, mono: bool) -> TextStyle {
+        TextStyle {
+            family: None,
+            size: font_size,
+            weight: 400,
+            italic: false,
+            mono,
+            letter_spacing: 0.0,
+            language: None,
+        }
+    }
+
+    fn text_metrics(&mut self, font_size: f32, mono: bool) -> Option<super::text::engine::FontMetrics> {
+        let style = Self::text_style_for(font_size, mono);
+        let font = self.text_engine.as_mut()?.font(&style)?;
+        Some(self.text_engine.as_ref()?.metrics(font))
+    }
+
+    fn engine_line_height(&mut self, font_size: f32, mono: bool) -> Option<f32> {
+        self.text_metrics(font_size, mono)
+            .map(|metrics| metrics.line_height)
+            .filter(|height| height.is_finite() && *height > 0.0)
+    }
+
+    fn engine_ascent(&mut self, font_size: f32, mono: bool) -> Option<f32> {
+        self.text_metrics(font_size, mono)
+            .map(|metrics| metrics.ascent)
+            .filter(|ascent| ascent.is_finite() && *ascent >= 0.0)
+    }
+
+    fn shape_text(
+        &mut self,
+        text: &str,
+        font_size: f32,
+        mono: bool,
+        wrap_width: Option<f32>,
+    ) -> Option<ShapedParagraph> {
+        let style = Self::text_style_for(font_size, mono);
+        self.text_engine.as_mut()?.shape(ShapeRequest {
+            text,
+            style: &style,
+            spans: &[],
+            width: wrap_width,
+            base_direction: BaseDirection::Auto,
+            whole_words: false,
+            tab_stop: 0.0,
+        })
+    }
+
+    fn shaped_line_offset_at(line: &ShapedLine, x: f32) -> usize {
+        let mut intervals = Vec::new();
+        for run in &line.runs {
+            for glyph in &run.glyphs {
+                if let Some(cluster) = &glyph.cluster {
+                    intervals.push((glyph.x, glyph.x + glyph.advance, cluster.clone()));
+                }
+            }
+        }
+        if intervals.is_empty() {
+            return line.range.start;
+        }
+        intervals.sort_by(|left, right| left.0.total_cmp(&right.0));
+        for (left, right, cluster) in &intervals {
+            if x <= *left {
+                return cluster.start;
+            }
+            if x < *right {
+                return if x < (*left + *right) / 2.0 {
+                    cluster.start
+                } else {
+                    cluster.end
+                };
+            }
+        }
+        line.range.end
+    }
+
+    fn shaped_line_caret_x(line: &ShapedLine, offset: usize) -> f32 {
+        for run in &line.runs {
+            for glyph in &run.glyphs {
+                let Some(cluster) = &glyph.cluster else {
+                    continue;
+                };
+                if offset == cluster.start {
+                    return glyph.x;
+                }
+                if offset == cluster.end {
+                    return glyph.x + glyph.advance;
+                }
+                if offset > cluster.start && offset < cluster.end {
+                    let fraction = (offset - cluster.start) as f32
+                        / (cluster.end - cluster.start).max(1) as f32;
+                    return glyph.x + glyph.advance * fraction;
+                }
+            }
+        }
+        line.x_offset + line.width
+    }
+
+    fn visual_line_spans(
+        &mut self,
+        value: &str,
+        font_size: f32,
+        mono: bool,
+        wrap_width: Option<f32>,
+    ) -> Vec<(usize, usize)> {
+        if let Some(paragraph) = self.shape_text(value, font_size, mono, wrap_width) {
+            return paragraph
+                .lines
+                .iter()
+                .map(|line| (line.range.start, line.range.end))
+                .collect();
+        }
+        line_spans(value)
+    }
+
     #[allow(clippy::too_many_arguments)]
-    #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
     fn text_offset_at(
-        &self,
+        &mut self,
         value: &str,
         x: f32,
         y: f32,
@@ -10948,28 +11134,16 @@ impl Context {
         line_height: f32,
         wrap_width: Option<f32>,
     ) -> usize {
-        #[cfg(not(target_arch = "wasm32"))]
-        if multiline {
-            let spans = visual_line_spans(value, font_size, mono, wrap_width);
-            let line = ((y / line_height.max(f32::EPSILON)).floor() as usize)
-                .min(spans.len().saturating_sub(1));
-            let (start, end) = spans[line];
-            if let Some(layout) = layout_text_shaped(
-                &value[start..end],
-                font_size,
-                None,
-                TextAlignment::Start,
-                mono,
-            ) {
-                return start + layout.source_offset(x, 0.0);
+        if let Some(paragraph) = self.shape_text(value, font_size, mono, wrap_width) {
+            let line = if multiline {
+                ((y / line_height.max(f32::EPSILON)).floor() as usize)
+                    .min(paragraph.lines.len().saturating_sub(1))
+            } else {
+                0
+            };
+            if let Some(line) = paragraph.lines.get(line) {
+                return Self::shaped_line_offset_at(line, x);
             }
-            return byte_at_column(value, start, end, (x / font_size.max(1.0)).round() as usize);
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(layout) =
-            layout_text_shaped(value, font_size, None, TextAlignment::Start, mono)
-        {
-            return layout.source_offset(x, 0.0);
         }
         let mut width = 0.0;
         for (offset, grapheme) in value.grapheme_indices(true) {
@@ -10984,7 +11158,7 @@ impl Context {
 
     #[allow(clippy::too_many_arguments)]
     fn text_caret_x(
-        &self,
+        &mut self,
         value: &str,
         offset: usize,
         font_size: f32,
@@ -10992,15 +11166,15 @@ impl Context {
         line_start: usize,
         line_end: usize,
     ) -> f32 {
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(layout) = layout_text_shaped(
+        if let Some(paragraph) = self.shape_text(
             &value[line_start..line_end],
             font_size,
-            None,
-            TextAlignment::Start,
             mono,
+            None,
         ) {
-            return layout.caret_x(offset.min(line_end) - line_start);
+            if let Some(line) = paragraph.lines.first() {
+                return Self::shaped_line_caret_x(line, offset.min(line_end) - line_start);
+            }
         }
         measure_text_width_styled(&value[line_start..offset.min(line_end)], font_size, mono)
     }
@@ -11018,7 +11192,7 @@ impl Context {
         mono: bool,
         wrap_width: Option<f32>,
     ) -> bool {
-        let spans = visual_line_spans(value, font_size, mono, wrap_width);
+        let spans = self.visual_line_spans(value, font_size, mono, wrap_width);
         let current_line = line_index(&spans, runtime.cursor);
         let (line_start, line_end) = spans[current_line];
         let column = value[line_start..runtime.cursor].chars().count();
@@ -17536,28 +17710,6 @@ fn line_spans(value: &str) -> Vec<(usize, usize)> {
     spans
 }
 
-fn visual_line_spans(
-    value: &str,
-    font_size: f32,
-    mono: bool,
-    wrap_width: Option<f32>,
-) -> Vec<(usize, usize)> {
-    #[cfg(not(target_arch = "wasm32"))]
-    if let Some(width) = wrap_width {
-        if let Some(layout) =
-            layout_text_shaped(value, font_size, Some(width), TextAlignment::Start, mono)
-        {
-            return layout
-                .lines
-                .iter()
-                .map(|line| (line.source_start, line.source_end))
-                .collect();
-        }
-    }
-    let _ = (font_size, mono, wrap_width);
-    line_spans(value)
-}
-
 fn line_index(spans: &[(usize, usize)], cursor: usize) -> usize {
     spans
         .iter()
@@ -18384,6 +18536,70 @@ mod tests {
         assert!(state.cursor > input.selection.unwrap().0);
         context.produce().unwrap();
         context.end_frame();
+    }
+
+    #[test]
+    fn caret_and_selection_follow_the_engine_shape() {
+        use super::super::text::engine::{BaseDirection, ShapeRequest};
+
+        let mut context = Context::new(Size::new(320.0, 120.0));
+        let mut value = "WAVE 你好 🚀 end".to_string();
+        let split = "WAVE 你好".len();
+        context.begin_frame(Size::new(320.0, 120.0));
+        context.request_focus("editor");
+        context.text_field("editor", &mut value);
+        context.produce().unwrap();
+        context.end_frame();
+
+        context.begin_frame(Size::new(320.0, 120.0));
+        context.set_text_input_selection("editor", 0, split);
+        context.text_field("editor", &mut value);
+        let state = context.text_input_state("editor").expect("text input state");
+        let frame = context.produce().unwrap();
+        context.end_frame();
+
+        let selection = frame
+            .display
+            .commands
+            .iter()
+            .find_map(|command| match command {
+                DrawCommand::Rect { x, width, color, .. } if color.a == 64 => {
+                    Some((*x, *width))
+                }
+                _ => None,
+            })
+            .expect("selection rectangle");
+        let style = Context::text_style_for(context.theme.font_sizes.body, false);
+        let paragraph = context
+            .text_engine
+            .as_mut()
+            .expect("text engine")
+            .shape(ShapeRequest {
+                text: &value,
+                style: &style,
+                spans: &[],
+                width: None,
+                base_direction: BaseDirection::Auto,
+                whole_words: false,
+                tab_stop: 0.0,
+            })
+            .expect("shaped paragraph");
+        let line = paragraph.lines.first().expect("shaped line");
+        let caret = Context::shaped_line_caret_x(line, split);
+        assert!(
+            (selection.1 - caret).abs() < 0.01,
+            "selection width {} did not match engine advance {}",
+            selection.1,
+            caret
+        );
+        assert!(
+            (state.cursor_x - selection.0 - caret).abs() < 0.01,
+            "caret {} did not match engine advance {} from origin {}",
+            state.cursor_x - selection.0,
+            caret,
+            selection.0
+        );
+        assert_eq!(state.selection, Some((0, split)));
     }
 
 

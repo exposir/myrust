@@ -268,6 +268,15 @@ impl GoldenHarness {
         } else {
             format!("{name}.png")
         };
+        // Native shaping picks the platform's system font, so a pixel golden
+        // belongs to the platform that produced it. MyGo renders with the
+        // same native engines; keeping macOS frames in their own set lets
+        // CoreText and the Linux font stack both have a correct baseline.
+        let filename = if cfg!(target_os = "macos") {
+            filename.replace(".png", "-macos.png")
+        } else {
+            filename
+        };
         let path = self.directory.join(filename);
         if self.update || !path.exists() {
             if self.update {
@@ -312,7 +321,7 @@ pub fn capture_cpu(
 }
 
 /// Captures an offscreen GPU frame, or returns `None` when no adapter exists.
-#[cfg(feature = "gpu")]
+#[cfg(all(feature = "gpu", target_os = "windows"))]
 pub fn capture_gpu(
     display: &DisplayList,
     size: RenderSize,
@@ -337,10 +346,19 @@ pub fn capture_gpu(
     GoldenImage::new(size.width, size.height, rgba).map(Some)
 }
 
+/// Captures an offscreen GPU frame. Only the Windows wgpu backend exists;
+/// Linux and macOS use the GL and Metal scene renderers instead.
+#[cfg(not(all(feature = "gpu", target_os = "windows")))]
+pub fn capture_gpu(
+    _display: &DisplayList,
+    _size: RenderSize,
+    _background: Color,
+) -> Result<Option<GoldenImage>, GoldenError> {
+    Ok(None)
+}
+
 fn encode_png(image: &GoldenImage) -> Result<Vec<u8>, GoldenError> {
-    let mut raw = Vec::with_capacity(
-        image.height as usize * (1 + image.width as usize * 4),
-    );
+    let mut raw = Vec::with_capacity(image.height as usize * (1 + image.width as usize * 4));
     for row in image.rgba.chunks_exact(image.width as usize * 4) {
         raw.push(0);
         raw.extend_from_slice(row);
@@ -560,7 +578,10 @@ mod tests {
     use crate::render::diff;
     use crate::theme::Theme;
 
-    fn context_display(size: Size, build: impl FnOnce(&mut crate::context::Context)) -> DisplayList {
+    fn context_display(
+        size: Size,
+        build: impl FnOnce(&mut crate::context::Context),
+    ) -> DisplayList {
         let mut context = crate::context::Context::new(size);
         context.set_theme(Theme::light());
         context.begin_frame(size);
@@ -591,7 +612,11 @@ mod tests {
                     button(context, "Continue");
                 });
         });
-        (display, RenderSize::new(320, 220), Color::rgb(247, 248, 250))
+        (
+            display,
+            RenderSize::new(320, 220),
+            Color::rgb(247, 248, 250),
+        )
     }
 
     fn text_scene() -> (DisplayList, RenderSize, Color) {
@@ -650,7 +675,11 @@ mod tests {
                         .children(|_| {});
                 });
         });
-        (display, RenderSize::new(280, 160), Color::rgb(238, 240, 244))
+        (
+            display,
+            RenderSize::new(280, 160),
+            Color::rgb(238, 240, 244),
+        )
     }
 
     fn partial_damage_scenes() -> (DisplayList, DisplayList, RenderSize, Color) {
@@ -698,15 +727,13 @@ mod tests {
             3,
             2,
             vec![
-                255, 0, 0, 255, 0, 255, 0, 128, 0, 0, 255, 0, 10, 20, 30, 40, 50, 60,
-                70, 80, 90, 100, 110, 120,
+                255, 0, 0, 255, 0, 255, 0, 128, 0, 0, 255, 0, 10, 20, 30, 40, 50, 60, 70, 80, 90,
+                100, 110, 120,
             ],
         )
         .unwrap();
-        let directory = std::env::temp_dir().join(format!(
-            "myrust-golden-roundtrip-{}",
-            std::process::id()
-        ));
+        let directory =
+            std::env::temp_dir().join(format!("myrust-golden-roundtrip-{}", std::process::id()));
         let path = directory.join("roundtrip.png");
         image.write_png(&path).unwrap();
         assert_eq!(GoldenImage::read_png(&path).unwrap(), image);
@@ -742,7 +769,7 @@ mod tests {
             .compare_or_update("partial-damage", &full, GoldenTolerance::EXACT)
             .unwrap();
 
-        #[cfg(feature = "gpu")]
+        #[cfg(all(feature = "gpu", target_os = "windows"))]
         {
             use crate::render::{RenderError, WgpuRenderer};
 
@@ -766,7 +793,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "gpu")]
+    #[cfg(all(feature = "gpu", target_os = "windows"))]
     #[test]
     fn gpu_readback_matches_the_cpu_goldens_when_an_adapter_exists() {
         for (name, (display, size, background)) in [

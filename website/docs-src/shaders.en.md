@@ -1,22 +1,22 @@
-Shaders are not implemented. MyRust does not expose a shading language, shader compiler, GPU pipeline or custom per-pixel effect. Drawing stays in `DisplayList`; the CPU rasterizer paints geometry and the optional wgpu backend consumes a fixed command subset.
+MyRust ships fixed internal shaders and exposes no shading language, shader compiler, GPU pipeline object or custom per-pixel effect. Drawing stays in `DisplayList`; the CPU rasterizer paints the same geometry, and the GPU scene renderers (GL/EGL, Metal and the Windows wgpu compatibility path) consume a fixed command subset through one shared instance layout.
 
 The closest alternatives are `DrawCommand` gradients, rounded rects, circles, lines, SVG paths and text, plus caller-composed `Color` blends. A per-pixel effect needs a caller-side image buffer and a renderer outside `myrust-ui`.
 
 ## Text, paths and icons
 
-There is no shader path for text, SVG paths or icon glyphs. `text`, `DrawCommand::SvgPath` and `icon` go through CPU glyph/path rasterization; colors are baked into commands.
+Text, SVG paths and icon glyphs do not have caller-controllable shaders. `text` is shaped and rasterized by the platform text engine (Pango, CoreText, Canvas or Portable), uploaded to a glyph atlas, and sampled by the fixed scene shader; `DrawCommand::SvgPath` and `icon` are rasterized into coverage masks before reaching the GPU. Colors are baked into commands.
 
 ## Effects on elements
 
-No element effect shader exists: no blur, glow, drop shadow, refraction, distortion, noise or custom mask. Alternatives are layered `DrawCommand`s, gradients, a pre-rendered image, or a platform compositor effect outside the crate.
+There is no public element-effect shader: no glow, refraction, distortion, noise or custom mask. The one built-in effect is backdrop blur, implemented as a GPU pass that copies the backdrop region, downsamples it by channel-wise box averaging, blurs rows then columns at 8 bits per channel, and composites the result for the effect batch. Drop shadows remain `DrawCommand` shadow instances rather than a shader surface.
 
 ## The backdrop
 
-There is no backdrop filter or live backdrop texture. Windows can request platform vibrancy via `WindowConfig::vibrancy`, but native UI content cannot sample or shade the desktop behind it.
+Backdrop blur is a `DisplayList::BackdropBlur` batch scoped to a rectangle. It samples the persistent front texture, not the desktop: window vibrancy requested through `WindowConfig::vibrancy` is still a platform window effect, and UI content cannot shade the area behind the native window. The Windows wgpu compatibility path reports backdrop batches as unsupported instead of drawing a wrong approximation.
 
 ## The language
 
-MyRust has no shader language, GLSL/WGSL authoring, function library, include resolver or hot reload. The optional wgpu renderer is an internal implementation detail, not a public shader surface.
+MyRust has no shader authoring language, function library, include resolver or hot reload. The internal shader sources are GLSL for GL/WebGL2, MSL for Metal and WGSL for the Windows wgpu path; they are implementation details, not a public shader surface.
 
 ## Uniforms
 
@@ -24,10 +24,10 @@ There are no uniforms, uniform buffers, bindings, textures or per-draw parameter
 
 ## Images
 
-`ImageData`/`image` carries decoded RGBA8 into one image command. The CPU presenter samples it bilinearly; the optional GPU presenter uploads content-versioned `RGBA8` or opaque-grayscale `R8` textures and samples them through an internal image shader. That sampler is fixed and not a public custom-shader surface.
+`ImageData`/`image` carries decoded RGBA8 into one image command. The CPU presenter samples it bilinearly; the GPU presenters upload content-versioned `RGBA8` or opaque-grayscale `R8` textures and sample them through the shared scene shader (NEAREST for glyph atlases, filtering for images). That sampler is fixed and not a public custom-shader surface.
 
 ## Errors and cost
 
-There is no shader compiler, reflection, pipeline cache, compile error type or GPU timing API. Cost is CPU rasterization plus whatever optional wgpu backend does internally; failures surface as `RasterError`/`RenderError`, not shader diagnostics.
+There is no public shader compiler, reflection, pipeline cache, compile error type or GPU timing API. The backends embed their sources and compile them when they initialize (GLSL for GL/WebGL2, MSL for Metal, WGSL for wgpu); a compile failure becomes a backend initialization error. Cost is CPU rasterization plus the internal GPU work; failures surface as `RasterError`/`RenderError`, not shader diagnostics.
 
 A real shader API would need a public pipeline/effect abstraction, GPU resource ownership, shader error reporting, cross-backend bindings and wasm/WebGL parity. None of that is present.
