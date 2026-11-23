@@ -30,7 +30,34 @@ pub mod sum;
 /// Floats per instance: fourteen four-float vectors.
 pub const INSTANCE_FLOATS: usize = 14 * 4;
 /// Width and height of the R8 coverage atlas.
-pub const ATLAS_SIZE: u32 = 2048;
+pub const ATLAS_SIZE: u32 = 4096;
+
+static ATLAS_RESETS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ATLAS_ALLOC: [std::sync::atomic::AtomicU64; 5] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+
+/// Number of times the mask atlas was recycled (debug hook).
+pub fn atlas_resets() -> u64 {
+    ATLAS_RESETS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Mask pixels allocated by kind since the module loaded (debug hook).
+///
+/// Returns `(glyph, shadow, svg, other, count)`.
+pub fn atlas_alloc_stats() -> [u64; 5] {
+    [
+        ATLAS_ALLOC[0].load(std::sync::atomic::Ordering::Relaxed),
+        ATLAS_ALLOC[1].load(std::sync::atomic::Ordering::Relaxed),
+        ATLAS_ALLOC[2].load(std::sync::atomic::Ordering::Relaxed),
+        ATLAS_ALLOC[3].load(std::sync::atomic::Ordering::Relaxed),
+        ATLAS_ALLOC[4].load(std::sync::atomic::Ordering::Relaxed),
+    ]
+}
 /// Width of a gradient LUT row.
 pub const LUT_WIDTH: u32 = 1024;
 /// Maximum number of gradient LUT rows.
@@ -370,10 +397,17 @@ pub struct MaskAtlas {
     pixels: Vec<u8>,
     color_pixels: Vec<u8>,
     revision: u64,
-    x: u32,
-    y: u32,
-    row_height: u32,
+    shelves: Vec<Shelf>,
+    next_y: u32,
     entries: HashMap<MaskKey, MaskEntry>,
+}
+
+/// One packed row of the mask atlas; later small masks can reuse its tail.
+#[derive(Debug, Clone, Copy)]
+struct Shelf {
+    y: u32,
+    height: u32,
+    x: u32,
 }
 
 impl MaskAtlas {
@@ -382,9 +416,8 @@ impl MaskAtlas {
             pixels: vec![0; (ATLAS_SIZE * ATLAS_SIZE) as usize],
             color_pixels: vec![0; (ATLAS_SIZE * ATLAS_SIZE * 4) as usize],
             revision: 1,
-            x: 0,
-            y: 0,
-            row_height: 0,
+            shelves: Vec::new(),
+            next_y: 0,
             entries: HashMap::new(),
         }
     }
@@ -421,6 +454,17 @@ impl MaskAtlas {
                 self.allocate(mask.width, mask.height)?
             }
         };
+        let kind = match &key {
+            MaskKey::Glyph { .. } | MaskKey::GlyphRun { .. } => 0,
+            MaskKey::Shadow { .. } => 1,
+            MaskKey::SvgFill { .. } | MaskKey::SvgStroke { .. } => 2,
+            _ => 3,
+        };
+        ATLAS_ALLOC[kind].fetch_add(
+            u64::from(mask.width) * u64::from(mask.height),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        ATLAS_ALLOC[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         for row in 0..mask.height as usize {
             let source = row * mask.width as usize;
             let destination = (y as usize + row) * ATLAS_SIZE as usize + x as usize;
@@ -456,26 +500,44 @@ impl MaskAtlas {
         if width == 0 || height == 0 || width > ATLAS_SIZE || height > ATLAS_SIZE {
             return None;
         }
-        if self.x + width > ATLAS_SIZE {
-            self.y = self.y.saturating_add(self.row_height);
-            self.x = 0;
-            self.row_height = 0;
+        // Best-fit among existing shelves, so glyph rows keep taking the
+        // tails left by large shadow and SVG masks instead of stranding
+        // them. A new shelf starts only when no earlier row has room.
+        let mut best: Option<(usize, u32)> = None;
+        for (index, shelf) in self.shelves.iter().enumerate() {
+            if shelf.height < height || ATLAS_SIZE.saturating_sub(shelf.x) < width {
+                continue;
+            }
+            let waste = shelf.height - height;
+            if best.map_or(true, |(_, current)| waste < current) {
+                best = Some((index, waste));
+            }
         }
-        if self.y + height > ATLAS_SIZE {
+        if let Some((index, _)) = best {
+            let shelf = &mut self.shelves[index];
+            let position = (shelf.x, shelf.y);
+            shelf.x += width + 1;
+            return Some(position);
+        }
+        if self.next_y.saturating_add(height) > ATLAS_SIZE {
             return None;
         }
-        let position = (self.x, self.y);
-        self.x += width + 1;
-        self.row_height = self.row_height.max(height);
+        let position = (0, self.next_y);
+        self.shelves.push(Shelf {
+            y: self.next_y,
+            height,
+            x: width + 1,
+        });
+        self.next_y = self.next_y.saturating_add(height + 1);
         Some(position)
     }
 
     fn reset(&mut self) {
+        ATLAS_RESETS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.pixels.fill(0);
         self.color_pixels.fill(0);
-        self.x = 0;
-        self.y = 0;
-        self.row_height = 0;
+        self.shelves.clear();
+        self.next_y = 0;
         self.entries.clear();
         self.revision = self.revision.wrapping_add(1).max(1);
     }
@@ -2997,6 +3059,22 @@ mod tests {
         let revision = atlas.revision();
         assert_eq!(atlas.entry(key, mask).unwrap(), entry);
         assert_eq!(atlas.revision(), revision);
+    }
+
+    #[test]
+    fn mask_atlas_matches_mygo_size_and_reuses_short_shelves() {
+        // MyGo's MaxAtlasSize is 4096. The flagship demo alone publishes more
+        // than 2048 px of glyphs plus shadows and SVG masks within the first
+        // frames, so the old 2048 atlas recycled and invalidated live UVs.
+        assert_eq!(ATLAS_SIZE, 4096);
+        let mut atlas = MaskAtlas::new();
+        assert_eq!(atlas.allocate(4095, 64), Some((0, 0)));
+        assert_eq!(atlas.allocate(32, 16), Some((0, 65)));
+        assert_eq!(atlas.allocate(16, 16), Some((33, 65)));
+        assert_eq!(atlas.allocate(16, 16), Some((50, 65)));
+        assert_eq!(atlas.allocate(64, 64), Some((0, 82)));
+        atlas.reset();
+        assert_eq!(atlas.allocate(16, 16), Some((0, 0)));
     }
 
     #[test]

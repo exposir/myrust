@@ -11,6 +11,7 @@ use myrust_ui::{
     diff, Color, CpuFrame, CpuRasterizer, Damage, DisplayList, DrawCommand, Point, Rect,
     RenderSize, Transform, WebGlSurface,
 };
+use myrust_ui::gpu::INSTANCE_FLOATS;
 use myrust_ui::text::canvas_js::CanvasEngine;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::Clamped;
@@ -320,6 +321,21 @@ pub fn demo_web_damage_height() -> u32 {
     STATS.with(|stats| stats.borrow().last_rect[3])
 }
 
+/// Number of atlas recycles since the wasm module loaded.
+#[wasm_bindgen]
+pub fn demo_web_atlas_resets() -> u32 {
+    myrust_ui::gpu::atlas_resets().min(u32::MAX as u64) as u32
+}
+
+/// Atlas allocation counters by kind (debug hook).
+#[wasm_bindgen]
+pub fn demo_web_atlas_debug(index: u32) -> f64 {
+    myrust_ui::gpu::atlas_alloc_stats()
+        .get(index as usize)
+        .copied()
+        .unwrap_or(0) as f64
+}
+
 /// Presented Rust frames since the surface was last attached.
 #[wasm_bindgen]
 pub fn demo_web_frames() -> u32 {
@@ -362,7 +378,29 @@ pub fn demo_web_peak_damage_pixels() -> u32 {
     STATS.with(|stats| stats.borrow().peak_pixels.min(u32::MAX as u64) as u32)
 }
 
-pub(crate) fn present(display: &DisplayList) {
+/// One presented frame's facts for the flagship demo's performance overlay.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct PresentInfo {
+    /// GPU draw calls issued by this frame; zero on the CPU path.
+    pub draw_calls: u32,
+    /// Physical pixels covered by the damaged regions.
+    pub damage_pixels: u64,
+    /// Physical pixels in the whole surface.
+    pub surface_pixels: u64,
+    /// GPU instances built for this frame; zero on the CPU path.
+    pub instances: usize,
+}
+
+fn damage_area(damage: &Damage) -> u64 {
+    damage.rects().iter().fold(0_u64, |total, rect| {
+        total.saturating_add(
+            (rect.width.max(0.0).ceil() as u64)
+                .saturating_mul(rect.height.max(0.0).ceil() as u64),
+        )
+    })
+}
+
+pub(crate) fn present(display: &DisplayList) -> PresentInfo {
     SURFACE.with(|slot| {
         let mut slot = slot.borrow_mut();
         match slot.as_mut() {
@@ -371,15 +409,22 @@ pub(crate) fn present(display: &DisplayList) {
                 dpr,
                 last_display,
             }) => {
+                let size = surface.size();
+                let surface_pixels = u64::from(size.width) * u64::from(size.height);
                 let display = device_display(display, *dpr);
                 let damage = last_display
                     .as_ref()
                     .map_or_else(Damage::full, |previous| {
-                        diff(previous, &display, surface.size())
+                        diff(previous, &display, size)
                     });
                 if damage.is_empty() {
                     STATS.with(|stats| stats.borrow_mut().record(&damage, 0));
-                    return;
+                    return PresentInfo {
+                        draw_calls: 0,
+                        damage_pixels: 0,
+                        surface_pixels,
+                        instances: surface.debug_instances().len() / INSTANCE_FLOATS,
+                    };
                 }
                 match surface.render(&display, &damage, Color::WHITE) {
                     Ok(stats) => {
@@ -387,9 +432,21 @@ pub(crate) fn present(display: &DisplayList) {
                             slot.borrow_mut().record(&damage, stats.draw_calls as u32)
                         });
                         *last_display = Some(display);
+                        PresentInfo {
+                            draw_calls: stats.draw_calls as u32,
+                            damage_pixels: damage_area(&damage),
+                            surface_pixels,
+                            instances: stats.gpu_instances,
+                        }
                     }
                     Err(_) => {
                         STATS.with(|slot| slot.borrow_mut().record(&damage, 0));
+                        PresentInfo {
+                            draw_calls: 0,
+                            damage_pixels: damage_area(&damage),
+                            surface_pixels,
+                            instances: surface.debug_instances().len() / INSTANCE_FLOATS,
+                        }
                     }
                 }
             }
@@ -402,13 +459,19 @@ pub(crate) fn present(display: &DisplayList) {
                 engine,
                 ..
             }) => {
+                let surface_pixels = u64::from(size.width) * u64::from(size.height);
                 let display = device_display(display, *dpr);
                 let damage = last_display
                     .as_ref()
                     .map_or_else(Damage::full, |previous| diff(previous, &display, *size));
                 if damage.is_empty() {
                     STATS.with(|stats| stats.borrow_mut().record(&damage, 0));
-                    return;
+                    return PresentInfo {
+                        draw_calls: 0,
+                        damage_pixels: 0,
+                        surface_pixels,
+                        instances: 0,
+                    };
                 }
                 let rendered = match (frame.as_ref(), engine.as_mut()) {
                     (Some(previous), Some(engine)) => CpuRasterizer::rasterize_damaged_with_engine(
@@ -436,15 +499,27 @@ pub(crate) fn present(display: &DisplayList) {
                         STATS.with(|stats| stats.borrow_mut().record(&damage, 0));
                         *frame = Some(next);
                         *last_display = Some(display);
+                        PresentInfo {
+                            draw_calls: 0,
+                            damage_pixels: damage_area(&damage),
+                            surface_pixels,
+                            instances: 0,
+                        }
                     }
                     Err(_) => {
                         STATS.with(|stats| stats.borrow_mut().record(&damage, 0));
+                        PresentInfo {
+                            draw_calls: 0,
+                            damage_pixels: damage_area(&damage),
+                            surface_pixels,
+                            instances: 0,
+                        }
                     }
                 }
             }
-            None => {}
+            None => PresentInfo::default(),
         }
-    });
+    })
 }
 
 fn put_cpu_frame(

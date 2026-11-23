@@ -43,6 +43,8 @@ use myrust_ui::ClipboardProvider;
 #[cfg(target_arch = "wasm32")]
 mod web;
 
+mod flagship;
+
 thread_local! {
     static APP: RefCell<Option<DemoApp>> = const { RefCell::new(None) };
     static COMMAND_BUFFER: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
@@ -188,6 +190,7 @@ struct DemoApp {
     game_2048: Option<Rc<RefCell<Game2048State>>>,
     game_snake: Option<Rc<RefCell<SnakeState>>>,
     game_tetris: Option<Rc<RefCell<TetrisState>>>,
+    flagship: Option<Rc<RefCell<flagship::FlagshipState>>>,
 }
 
 /// A file dropped on the drag-and-drop demo. A browser exposes its name,
@@ -210,6 +213,7 @@ impl DemoApp {
         let game_2048 = (slug == 84).then(|| Rc::new(RefCell::new(Game2048State::new(Rc::clone(&probe)))));
         let game_snake = (slug == 85).then(|| Rc::new(RefCell::new(SnakeState::new(Rc::clone(&probe)))));
         let game_tetris = (slug == 86).then(|| Rc::new(RefCell::new(TetrisState::new(Rc::clone(&probe)))));
+        let flagship = (slug == 87).then(|| Rc::new(RefCell::new(flagship::FlagshipState::new())));
         let ui = match slug {
             0 => {
                 let view_selected = Rc::clone(selected.as_ref().expect("tabs selection"));
@@ -1035,6 +1039,11 @@ impl DemoApp {
                 let view_state = Rc::clone(game_tetris.as_ref().expect("tetris state"));
                 NativeUi::new(move |context| tetris_demo(context, &view_state))
             }
+            87 => {
+                let view_state = Rc::clone(flagship.as_ref().expect("flagship state"));
+                let view_probe = Rc::clone(&probe);
+                NativeUi::new(move |context| flagship::demo(context, &view_state, &view_probe))
+            }
             _ => {
                 let done = Rc::new(Cell::new(2_i32));
                 let view_done = Rc::clone(&done);
@@ -1055,7 +1064,7 @@ impl DemoApp {
         })
         // The game pages are applications, not demo cards: they own the
         // whole window, so the preview's padding would leave a white frame.
-        .with_preview(!matches!(slug, 84..=86));
+        .with_preview(!matches!(slug, 84..=87));
         let _ = ui.set_clipboard_provider(WasmClipboard);
         #[cfg(target_arch = "wasm32")]
         if let Ok(engine) = myrust_ui::text::canvas_js::CanvasEngine::new() {
@@ -1072,6 +1081,7 @@ impl DemoApp {
             game_2048,
             game_snake,
             game_tetris,
+            flagship,
         }
     }
 }
@@ -1888,7 +1898,21 @@ pub extern "C" fn demo_render(slug: u32, width: f32, height: f32, dpr: f32) -> u
         let bytes = serialize_commands(&frame.display.commands, dpr, ui_font.as_deref());
         COMMAND_BUFFER.with(|buffer| *buffer.borrow_mut() = bytes);
         #[cfg(target_arch = "wasm32")]
-        web::present(&frame.display);
+        {
+            let presented = web::present(&frame.display);
+            if let Some(flagship) = app.flagship.as_ref() {
+                flagship::store_stats(flagship, flagship::FlagshipStats {
+                    frame: frame.frame_stats,
+                    commands: frame.display.commands.len(),
+                    instances: presented.instances,
+                    damage_ratio: if presented.surface_pixels == 0 {
+                        0.0
+                    } else {
+                        presented.damage_pixels as f32 / presented.surface_pixels as f32
+                    },
+                });
+            }
+        }
         true
     });
     if !rendered {

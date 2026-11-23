@@ -1,6 +1,25 @@
 
 
 /**
+ * Atlas allocation counters by kind (debug hook).
+ * @param {number} index
+ * @returns {number}
+ */
+export function demo_web_atlas_debug(index) {
+    const ret = wasm.demo_web_atlas_debug(index);
+    return ret;
+}
+
+/**
+ * Number of atlas recycles since the wasm module loaded.
+ * @returns {number}
+ */
+export function demo_web_atlas_resets() {
+    const ret = wasm.demo_web_atlas_resets();
+    return ret >>> 0;
+}
+
+/**
  * Returns 1 for WebGL2, 2 for the CPU fallback, and 0 when detached.
  * @returns {number}
  */
@@ -851,7 +870,7 @@ function __wbg_get_imports() {
             return ret;
         },
         __wbindgen_generic_0000000000000001: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 436, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 438, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen_a35d33187f6c99d7___convert__closures_____invoke___wasm_bindgen_a35d33187f6c99d7___JsValue__core_37ee0ce0c4cd57d5___result__Result_____wasm_bindgen_a35d33187f6c99d7___JsError___true_);
             return ret;
         },

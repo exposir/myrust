@@ -652,7 +652,12 @@ impl Context {
         }
     }
 
-    pub(crate) fn set_theme(&mut self, theme: Theme) {
+    /// Applies a theme to the widgets built after this call.
+    ///
+    /// [`crate::NativeUi`] installs its own theme at the start of every frame,
+    /// so a custom view calls this inside its callback to switch palettes at
+    /// runtime.
+    pub fn set_theme(&mut self, theme: Theme) {
         self.theme = theme;
     }
 

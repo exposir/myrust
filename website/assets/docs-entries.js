@@ -978,5 +978,16 @@ window.__DOC_ENTRIES__ = [
 "text": "A picture of a person, or their initials.",
 "textZh": "人物图片或其姓名首字母。",
 "url": "/docs/ui/avatar/"
+},
+{
+"title": "Flagship",
+"titleZh": "旗舰控制台",
+"section": "Guides",
+"sectionZh": "指南",
+"sectionId": "guides",
+"status": "done",
+"text": "AETHER: a live deep-field array console built entirely from MyRust primitives — a virtualized 1,024-row queue, three chart forms, a backdrop-blurred drawer and runtime theme switching.",
+"textZh": "AETHER：完全由 MyRust 原生构建的深空阵列控制台——1024 行虚拟滚动队列、三种图表、背景模糊抽屉与运行时主题切换。",
+"url": "/docs/ui/flagship/"
 }
 ];

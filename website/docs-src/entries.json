@@ -1374,5 +1374,21 @@
     "detail": true,
     "preview": "avatar",
     "height": 150
+  },
+  {
+    "section": "guides",
+    "sectionTitle": "Guides",
+    "sectionTitleZh": "指南",
+    "index": 26,
+    "title": "Flagship",
+    "titleZh": "旗舰控制台",
+    "status": "done",
+    "description": "AETHER: a live deep-field array console built entirely from MyRust primitives — a virtualized 1,024-row queue, three chart forms, a backdrop-blurred drawer and runtime theme switching.",
+    "descriptionZh": "AETHER：完全由 MyRust 原生构建的深空阵列控制台——1024 行虚拟滚动队列、三种图表、背景模糊抽屉与运行时主题切换。",
+    "slug": "flagship",
+    "anchor": "guides",
+    "detail": true,
+    "preview": "flagship",
+    "height": 900
   }
 ]

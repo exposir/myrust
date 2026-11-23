@@ -253,6 +253,28 @@ const demos = [
     { c: { text: "Tetris" } },
     { key: "Space", e: { probeRange: [1, 10000] } },
     { c: { text: "New Game" }, e: { probe: 0 } }] },
+  // The flagship is an application page rather than a widget card: its
+  // narrow layout is taller than the usual preview, so the runner gives it
+  // the full canvas. The steps walk the real toolbar, drawer, table and
+  // console rather than a test-only path.
+  { slug: "flagship", h: 1400, steps: [
+    { c: { text: "新建观测 New" }, e: { probe: 130 } },
+    { c: { text: "×" }, e: { probe: 131 } },
+    { c: { text: "◐" }, e: { probe: 102 } },
+    { c: { text: "◐" }, e: { probe: 101 } },
+    { c: { text: "● LIVE" }, e: { probe: 110 } },
+    { c: { text: "○ PAUSED" }, e: { probe: 104 } },
+    { c: { text: "Σ" }, e: { probe: 120 } },
+    { c: { text: "Σ" }, e: { probe: 121 } },
+    { c: { text: "新建观测 New" }, e: { probe: 130 } },
+    { c: { text: "写入队列 Queue observation" }, e: { probe: 132 } },
+    { c: { text: "自动校准 / Auto-calibrate" }, e: { probe: 150 } },
+    { c: { text: "自动校准 / Auto-calibrate" }, e: { probe: 151 } },
+    { c: { xy: [300, 900] }, wheel: 480, e: { probeRange: [300, 500] } },
+    { c: { text: "发射 Transmit" },
+      e: { probe: 170, text: "指令已发送 / Command transmitted · ACK 42 ms" } },
+    { c: { text: "S-band" }, e: { unchanged: true } },
+    { c: { text: "X-band" }, e: { probe: 142 } }] },
 ];
 
 const task = await taskSpace("docs-demo-functional");
@@ -334,7 +356,12 @@ for (const demo of demos) {
       console.log("F " + demo.slug + " " + JSON.stringify(target) + " label-missing");
       failed++; continue;
     }
-    if (point && step.hover) {
+    if (point && step.wheel) {
+      await page.mouse.move(point.x, point.y);
+      await sleep(120);
+      await page.mouse.wheel(0, step.wheel, {label: "scroll flagship table"});
+      await sleep(400);
+    } else if (point && step.hover) {
       await page.mouse.move(point.x, point.y);
       await sleep(600);
     } else if (point && step.drag) {
