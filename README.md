@@ -4,6 +4,8 @@
 
 # MyRust
 
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](https://github.com/the-shop/mitnc/blob/v1.1/LICENSE)
+
 **Desktop apps in Rust, with a web frontend or a native WebView — plus an immediate-mode native UI library with 87 live demo pages.**
 
 The project site is static: [`website/index.html`](website/index.html) is the homepage, and
