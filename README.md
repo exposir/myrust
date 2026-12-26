@@ -373,7 +373,7 @@ let _watch = watcher.watch(|content| match content {
 
 ## License
 
-MIT
+[MITNC-1.1](LICENSE)
 
 ---
 
